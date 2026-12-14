@@ -1,0 +1,537 @@
+diff --git a/vllm/entrypoints/anthropic/api_router.py b/vllm/entrypoints/anthropic/api_router.py
+--- a/vllm/entrypoints/anthropic/api_router.py
++++ b/vllm/entrypoints/anthropic/api_router.py
+@@ -73,8 +73,13 @@ async def create_messages(request: AnthropicMessagesRequest, raw_request: Reques
+     try:
+         generator = await handler.create_messages(request, raw_request)
+     except Exception as e:
+-        logger.exception("Error in create_messages: %s", e)
+-        return translate_error_response(create_error_response(e))
++        error = create_error_response(e)
++        # A client's error (400, 409) is its answer, as on the OpenAI routes;
++        # only the server's own failures are logged, by their class and cause
++        # (D39, the reference's patch 07).
++        if error.error.code >= HTTPStatus.INTERNAL_SERVER_ERROR:
++            logger.exception("Error in create_messages (%s)", type(e).__name__)
++        return translate_error_response(error)
+ 
+     if isinstance(generator, ErrorResponse):
+         return translate_error_response(generator)
+@@ -111,8 +116,13 @@ async def count_tokens(request: AnthropicCountTokensRequest, raw_request: Reques
+     try:
+         response = await handler.count_tokens(request, raw_request)
+     except Exception as e:
+-        logger.exception("Error in count_tokens: %s", e)
+-        return translate_error_response(create_error_response(e))
++        error = create_error_response(e)
++        # A client's error (400, 409) is its answer, as on the OpenAI routes;
++        # only the server's own failures are logged, by their class and cause
++        # (D39, the reference's patch 07).
++        if error.error.code >= HTTPStatus.INTERNAL_SERVER_ERROR:
++            logger.exception("Error in count_tokens (%s)", type(e).__name__)
++        return translate_error_response(error)
+ 
+     if isinstance(response, ErrorResponse):
+         return translate_error_response(response)
+diff --git a/vllm/entrypoints/launchers/utils/server_utils.py b/vllm/entrypoints/launchers/utils/server_utils.py
+--- a/vllm/entrypoints/launchers/utils/server_utils.py
++++ b/vllm/entrypoints/launchers/utils/server_utils.py
+@@ -89,6 +89,10 @@ async def lifespan(app: FastAPI):
+ 
+         # In the Inkling image: the watchdogs (D30) and the readings' sampler (D20), from the start.
+         from vllm.entrypoints.serve.utils import watchdog
++        from vllm.logging_utils.without_content import serving_begins
++
++        # From here on a failure is told by its cause, never its message (D39).
++        serving_begins()
+ 
+         watchdog_task = watchdog.start(app)
+         if watchdog_task is not None:
+diff --git a/vllm/logging_utils/dump_input.py b/vllm/logging_utils/dump_input.py
+--- a/vllm/logging_utils/dump_input.py
++++ b/vllm/logging_utils/dump_input.py
+@@ -83,15 +83,10 @@ def _dump_engine_exception(
+     scheduler_output: SchedulerOutput,
+     scheduler_stats: SchedulerStats | None,
+ ):
+-    logger.error(
+-        "Dumping input data for V1 LLM engine (v%s) with config: %s, ",
+-        VLLM_VERSION,
+-        config,
+-    )
+-    try:
+-        dump_obj = prepare_object_to_dump(scheduler_output)
+-        logger.error("Dumping scheduler output for model execution: %s", dump_obj)
+-        if scheduler_stats:
+-            logger.error("Dumping scheduler stats: %s", scheduler_stats)
+-    except Exception:
+-        logger.exception("Error preparing object to dump")
++    # By counts and numbers alone (D39, the reference's patch 49): upstream
++    # dumped the step's requests, their sampling parameters (stop strings, a
++    # schema, a grammar) and media identifiers among them.
++    from vllm.logging_utils.failed_step import failed_step_lines
++
++    for line in failed_step_lines(VLLM_VERSION, config, scheduler_output, scheduler_stats):
++        logger.error("%s", line)
+diff --git a/vllm/logging_utils/failed_step.py b/vllm/logging_utils/failed_step.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/logging_utils/failed_step.py
+@@ -0,0 +1,66 @@
++# SPDX-License-Identifier: Apache-2.0
++"""What the log says of an engine step that failed: counts and numbers alone (D39; the reference's patch 49).
++
++A step's requests are the server's conversations: their token ids (a prompt's,
++and the model's own answer), their ids, sampling parameters (a bad word, a
++schema or a grammar's literals, extension values) and media are never written,
++however the step failed, so that one request's failure leaves no other's content
++in a log on a disk. Standard library only.
++"""
++
++from __future__ import annotations
++
++import dataclasses
++from typing import Any
++
++_STEP_COUNTS = (
++    "scheduled_new_reqs",
++    "num_scheduled_tokens",
++    "scheduled_spec_decode_tokens",
++    "scheduled_encoder_inputs",
++    "num_common_prefix_blocks",
++    "finished_req_ids",
++    "free_encoder_mm_hashes",
++)
++
++
++def counts_of_a_step(scheduler_output: Any) -> str:
++    """How many requests, tokens and blocks a step held, by name: lengths and numbers, never an element."""
++    parts = []
++    for name in _STEP_COUNTS:
++        try:
++            parts.append(f"{name}={len(getattr(scheduler_output, name, None))}")
++        except TypeError:
++            parts.append(f"{name}=?")
++    cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
++    try:
++        parts.append(f"scheduled_cached_reqs={len(cached.req_ids)}")
++    except (AttributeError, TypeError):
++        parts.append("scheduled_cached_reqs=?")
++    tokens = getattr(scheduler_output, "total_num_scheduled_tokens", None)
++    parts.append(f"total_num_scheduled_tokens={tokens if isinstance(tokens, int) else '?'}")
++    return ", ".join(parts)
++
++
++def numbers_of_the_stats(scheduler_stats: Any) -> str:
++    """The scheduler's own numbers (requests running and waiting, the cache's use), by name: every field of the
++    statistics that is a number, and no other."""
++    parts = []
++    for field in dataclasses.fields(scheduler_stats):
++        value = getattr(scheduler_stats, field.name, None)
++        if isinstance(value, (bool, int, float)):
++            parts.append(f"{field.name}={value}")
++    return ", ".join(parts)
++
++
++def failed_step_lines(version: str, config: Any, scheduler_output: Any, scheduler_stats: Any) -> list[str]:
++    """The lines that tell a failed step: the server's own configuration (no request is in it), the step's counts
++    and the scheduler's numbers."""
++    lines = [
++        f"A model execution step failed in the V1 LLM engine (v{version}) with config: {config}",
++        "The failed step, by counts alone (no request's tokens, ids or parameters are logged): "
++        + counts_of_a_step(scheduler_output),
++    ]
++    if scheduler_stats:
++        lines.append(f"The scheduler's numbers: {numbers_of_the_stats(scheduler_stats)}")
++    return lines
+diff --git a/vllm/logging_utils/formatter.py b/vllm/logging_utils/formatter.py
+--- a/vllm/logging_utils/formatter.py
++++ b/vllm/logging_utils/formatter.py
+@@ -4,6 +4,8 @@
+ import logging
+ from pathlib import Path
+ 
++from vllm.logging_utils.without_content import failure, serving
++
+ JSON_FORMAT = (
+     "%(asctime)s %(levelname)s %(name)s %(processName)s %(process)d %(message)s"
+ )
+@@ -19,6 +21,16 @@ class NewLineFormatter(logging.Formatter):
+         if self.use_relpath:
+             self.root_dir = Path(__file__).resolve().parent.parent.parent
+ 
++    def formatException(self, ei):
++        # An exception a logger prints (logger.exception, exc_info=True), in any
++        # process of the server that has begun to take requests, is told by its
++        # cause: its type and frames, never its message, which may quote a
++        # request (vllm/logging_utils/without_content.py, D39). Before, as Python
++        # tells it: a failed start is for its operator to read.
++        if ei[1] is None or not serving():
++            return super().formatException(ei)
++        return failure(ei[1])
++
+     def format(self, record):
+         def shrink_path(relpath: Path) -> str:
+             """Shortens a file path for logging display:
+diff --git a/vllm/logging_utils/without_content.py b/vllm/logging_utils/without_content.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/logging_utils/without_content.py
+@@ -0,0 +1,261 @@
++# SPDX-License-Identifier: Apache-2.0
++"""A failure told by its cause and never by a conversation's content (D39; the reference's patches 22, 49, 64).
++
++Python's own traceback ends with the exception's message, which may quote the
++request it failed on (a value in a prompt, a schema's literal, a file's name, a
++token the model wrote). The log keeps what failed and where: the exception's
++type and the frames it passed through (file, line, function and that line of
++code), for each exception of its chain and of a group, and the length of each
++message, never the message. The client that sent the request is answered with
++the message; the log is not.
++
++A few exceptions are made by the GPU runtime alone: running out of memory, a
++CUDA error. Their message is free text too, so it is left out like any other;
++what the runtime gives of them apart from the message, a number, is told (a CUDA
++error's code).
++
++Standard library only: every process of the server uses it, the logging
++formatter of vLLM's own logger among them. A process starts as Python tells
++failures, message and all (what stops a server from starting is for its
++operator to read, and no request is in it); ``serving_begins`` is called where
++the process is about to take its first request, and from then on every failure
++it logs or fails with is told by its cause alone: through vLLM's loggers, through
++every other logger of the process (uvicorn's, asyncio's, a library's), through
++the loop's own handler for a task nobody awaited, and through Python's hooks for
++an exception that ends a thread or that nothing could raise. The one thing a
++request writes that is no failure, the target of a WebSocket upgrade that
++uvicorn's protocol logs as it answers it, is told by its fact alone too
++(_WebSocketRecords).
++"""
++
++from __future__ import annotations
++
++import functools
++import logging
++import os
++import sys
++import threading
++import traceback
++
++# The sub-exceptions of a group shown, each as its own chain.
++_MAX_SUB_EXCEPTIONS = 8
++_CAUSE = "The above exception was the direct cause of the following exception:"
++_CONTEXT = "During handling of the above exception, another exception occurred:"
++# Exceptions the GPU runtime makes, by the name of exactly that class (never a subclass of it), and the attribute of
++# each that is a number of the runtime's own: what is told of them beside their type.
++_RUNTIME_CODES = ("error_code",)
++_RUNTIME_ERRORS = frozenset(
++    {
++        "torch.OutOfMemoryError",
++        "torch.cuda.OutOfMemoryError",
++        "torch.AcceleratorError",
++        "torch.cuda.AcceleratorError",
++    }
++)
++
++
++def _name(exc: BaseException) -> str:
++    kind = type(exc)
++    if kind.__module__ in ("builtins", "__main__"):
++        return kind.__qualname__
++    return f"{kind.__module__}.{kind.__qualname__}"
++
++
++def _withheld(exc: BaseException) -> str:
++    try:
++        size = len(str(exc))
++    except Exception:
++        return "its message left out of the log"
++    if not size:
++        return "no message"
++    return f"its message, {size} character{'' if size == 1 else 's'}, left out of the log"
++
++
++def _numbers(exc: BaseException) -> str:
++    """The numbers the GPU runtime gives of its own exception apart from its message (a CUDA error's code), each as
++    ``; name value``, for a type that is exactly one of _RUNTIME_ERRORS and a whole number only, never a text."""
++    if _name(exc) not in _RUNTIME_ERRORS:
++        return ""
++    told = []
++    for attribute in _RUNTIME_CODES:
++        try:
++            value = getattr(exc, attribute, None)
++        except Exception:
++            continue
++        if type(value) is int and abs(value) < 1 << 63:
++            told.append(f"; {attribute} {value}")
++    return "".join(told)
++
++
++def _said(exc: BaseException) -> str:
++    """The exception's line: its type, how long its message is (never the message), and the numbers the runtime gives
++    of its own exceptions."""
++    return f"{_name(exc)} ({_withheld(exc)}{_numbers(exc)})"
++
++
++def _chain(exc: BaseException) -> list[tuple[BaseException, str]]:
++    """The exceptions that led to ``exc``, earliest first, each with the words
++    Python puts between it and the next one ("" after ``exc`` itself)."""
++    chain: list[tuple[BaseException, str]] = []
++    seen: set[int] = set()
++    current: BaseException | None = exc
++    link = ""
++    while current is not None and id(current) not in seen:
++        seen.add(id(current))
++        chain.append((current, link))
++        if current.__cause__ is not None:
++            current, link = current.__cause__, _CAUSE
++        elif current.__context__ is not None and not current.__suppress_context__:
++            current, link = current.__context__, _CONTEXT
++        else:
++            current = None
++    return chain[::-1]
++
++
++def failure(exc: BaseException) -> str:
++    """``exc``'s traceback as Python prints it, without any exception's message
++    or note: each frame (file, line, function, that line of code) and each
++    exception's type, for every exception of the chain and of a group."""
++    lines: list[str] = []
++    for e, link in _chain(exc):
++        frames = traceback.format_list(traceback.extract_tb(e.__traceback__))
++        if frames:
++            lines.append("Traceback (most recent call last):\n")
++            lines.extend(frames)
++        lines.append(f"{_said(e)}\n")
++        if isinstance(e, BaseExceptionGroup):
++            subs = e.exceptions
++            for k, sub in enumerate(subs[:_MAX_SUB_EXCEPTIONS], 1):
++                lines.append(f"+-- sub-exception {k} of {len(subs)}:\n")
++                lines.extend(f"|   {line}\n" for line in failure(sub).splitlines())
++            if len(subs) > _MAX_SUB_EXCEPTIONS:
++                lines.append(f"+-- and {len(subs) - _MAX_SUB_EXCEPTIONS} more\n")
++        if link:
++            lines.append(f"\n{link}\n\n")
++    return "".join(lines).rstrip("\n")
++
++
++_serving = False
++_stdlib_format_exception = logging.Formatter.formatException
++
++
++def serving() -> bool:
++    """Whether this process has begun to take requests: from then on its logger's tracebacks are ``failure``'s."""
++    return _serving
++
++
++def _format_exception(self: logging.Formatter, ei: tuple) -> str:
++    """``logging.Formatter.formatException`` of every formatter in the process that does not have one of its own once
++    it serves: uvicorn's, asyncio's and a library's tell a failure by its cause alone, as vLLM's own does."""
++    if ei[1] is None or not serving():
++        return _stdlib_format_exception(self, ei)
++    return failure(ei[1])
++
++
++def _loop_failed(loop: object, context: dict) -> None:
++    """The handler of an asyncio loop for a task or callback that failed with nobody to hear it. asyncio's own logs each
++    item of ``context`` by its repr (a task's repr holds its exception's message, a callback's its arguments), so this
++    logs that it happened and the exception's cause, and nothing else of the context."""
++    exc = context.get("exception")
++    logging.getLogger("asyncio").error(
++        "An asyncio task or callback failed, its message and the objects it names left out of the log\n%s",
++        failure(exc) if isinstance(exc, BaseException) else "no exception",
++    )
++
++
++# What uvicorn's WebSocket protocols log, and the websockets library with them, is told without its arguments.
++_WEBSOCKET_FOLDERS = ("websockets", "wsproto")
++_UPGRADE_SAID = (
++    "A WebSocket upgrade request was answered: the client's address and the request's target (a path and a query string, "
++    "whatever the caller wrote) are not logged"
++)
++
++
++def _websocket_code(path: str) -> bool:
++    """Whether a source file is a WebSocket protocol's: uvicorn's (uvicorn/protocols/websockets/...) or the library's
++    (websockets/..., wsproto/...), which uvicorn hands its own logger to."""
++    return any(folder in _WEBSOCKET_FOLDERS for folder in os.path.normpath(path).split(os.sep)[:-1])
++
++
++class _WebSocketRecords(logging.Filter):
++    """uvicorn's WebSocket protocols log every upgrade they answer, accepted, refused (403) or answered by a status of the
++    application's, as an INFO record of the logger ``uvicorn.error`` that names the client's address and the request's target,
++    the path and the query string the caller wrote, and this holds with no WebSocket route in use: a request that asks for an
++    upgrade and finds none is answered 403 and logged all the same. ``--disable-uvicorn-access-log`` is the HTTP access
++    log's switch and reaches none of it. A record of that code that has arguments is told with none: that an upgrade was
++    answered, never to whom or for what; one with none (a failure of the application, whose traceback ``failure`` tells) is left
++    as it is."""
++
++    def filter(self, record: logging.LogRecord) -> bool:
++        if record.args and _websocket_code(record.pathname):
++            record.msg, record.args = _UPGRADE_SAID, ()
++        return True
++
++
++def ends_by_number(target):
++    """A process's target (the engine's, a worker's) that ends the process by a number alone, whatever escapes it.
++
++    multiprocessing's bootstrap prints the traceback of an exception that escapes a process's target straight to stderr,
++    message and chain and all, before the exit status 1: neither logging's formatter nor ``sys.excepthook`` is asked. A
++    failure of the target's own handlers (the client's being told, the shutdown in its ``finally``), an exception group,
++    anything that is no ``Exception``, reaches it that way, and may quote a request. Here whatever escapes is told by its
++    cause alone (``failure``: types, frames and message lengths) and the process ends with the status 1, which the
++    bootstrap prints nothing for; an exit by a number (a SystemExit with an int or none, which is how the target ends a
++    clean shutdown or a failure it has told) goes through as it is. An exit by a text is the bootstrap's to print, so it is
++    told the same way."""
++
++    @functools.wraps(target)
++    def run(*args, **kwargs):
++        try:
++            return target(*args, **kwargs)
++        except SystemExit as exit_:
++            if exit_.code is None or type(exit_.code) is int:
++                raise
++            ended = exit_
++        except BaseException as failed:
++            ended = failed
++        try:
++            told = failure(ended)
++        except BaseException:
++            told = "the failure itself could not be told"
++        print(f"A process of this server ended on a failure nothing had handled, its message left out of the log:\n{told}",
++              file=sys.stderr, flush=True)
++        raise SystemExit(1) from None
++
++    return run
++
++
++def serving_begins() -> None:
++    """This process is about to take requests: failures are told by their cause alone from here on, in the tracebacks
++    of every logger of the process (uvicorn's and asyncio's among them), in the handler of the loop that runs here (a task
++    nobody awaited), and in what Python's own hooks print for an exception that ends the main thread or a thread, or that
++    nothing could raise; and the records of a WebSocket upgrade, which name its target, are told without it (uvicorn replaces
++    the handlers of its loggers when it is configured, never their filters)."""
++    global _serving
++    _serving = True
++
++    def main_thread(kind, value, trace) -> None:
++        print(failure(value if value is not None else kind()), file=sys.stderr)
++
++    def another_thread(args) -> None:
++        if args.exc_value is not None:
++            name = args.thread.name if args.thread is not None else "unnamed"
++            print(f"Exception in thread {name}:\n{failure(args.exc_value)}", file=sys.stderr)
++
++    def unraisable(args) -> None:
++        if args.exc_value is not None:
++            print(f"Exception ignored, which nothing could raise:\n{failure(args.exc_value)}", file=sys.stderr)
++
++    sys.excepthook = main_thread
++    threading.excepthook = another_thread
++    sys.unraisablehook = unraisable
++    logging.Formatter.formatException = _format_exception
++    uvicorn_error = logging.getLogger("uvicorn.error")
++    if not any(isinstance(each, _WebSocketRecords) for each in uvicorn_error.filters):
++        uvicorn_error.addFilter(_WebSocketRecords())
++    try:
++        import asyncio
++
++        asyncio.get_running_loop().set_exception_handler(_loop_failed)
++    except RuntimeError:
++        pass  # no loop runs in this thread (the engine's process has none): there is no task here to fail unheard
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -22,6 +22,7 @@ import pydantic
+ import zmq
+ 
+ import vllm.envs as envs
++from vllm.logging_utils.without_content import ends_by_number, serving_begins
+ from vllm.config import ParallelConfig, VllmConfig
+ from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS
+ from vllm.config.utils import hash_config
+@@ -1691,6 +1692,7 @@ class EngineCoreProc(EngineCore):
+         return init_message.addresses
+ 
+     @staticmethod
++    @ends_by_number
+     def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
+         """Launch EngineCore busy loop in background process."""
+         vllm_config: VllmConfig = kwargs["vllm_config"]
+@@ -1867,6 +1869,8 @@ class EngineCoreProc(EngineCore):
+     @fault_tolerant_wrapper
+     def run_busy_loop(self):
+         """Core busy loop of the EngineCore."""
++        # From here on a failure is told by its cause, never its message (D39).
++        serving_begins()
+         while self._handle_shutdown():
+             # 1) Poll the input queue until there is work to do.
+             self._process_input_queue()
+@@ -2441,11 +2445,13 @@ class EngineCoreProc(EngineCore):
+         data (see `MultiModalCacheMissError`). Logged at warning, not exception,
+         because it is expected and self-healing.
+         """
++        # The items' hashes are digests of a caller's media: counted, never
++        # logged (D39, the reference's patch 54).
+         logger.warning(
+-            "Multi-modal cache miss for request %s (mm_hashes=%s): P0/P1 cache "
++            "Multi-modal cache miss for request %s (%d items): P0/P1 cache "
+             "drift; returning a retryable response so the items are resent with data.",
+             request.request_id,
+-            err.mm_hashes,
++            len(err.mm_hashes),
+         )
+         self.output_queue.put_nowait(
+             (
+@@ -2494,7 +2500,13 @@ class EngineCoreProc(EngineCore):
+     def _handle_request_validation_error(
+         self, request: EngineCoreRequest, error: VLLMValidationError
+     ) -> None:
+-        logger.info("Request %s failed validation: %s", request.request_id, error)
++        # The answer carries the refusal's words; the log names the field alone
++        # (D39: a refusal may quote what the request held).
++        logger.info(
++            "Request %s failed validation (parameter %s)",
++            request.request_id,
++            getattr(error, "parameter", None),
++        )
+         self._send_finish_outputs_to_client(
+             [request.request_id],
+             request.client_index,
+@@ -2851,6 +2863,8 @@ class DPEngineCoreProc(EngineCoreProc):
+     @fault_tolerant_wrapper
+     def run_busy_loop(self):
+         """Core busy loop of the EngineCore for data parallel case."""
++        # From here on a failure is told by its cause, never its message (D39).
++        serving_begins()
+         # Loop until process is sent a SIGINT or SIGTERM
+         while self._handle_shutdown():
+             # 1) Poll the input queue until there is work to do.
+diff --git a/vllm/v1/executor/multiproc_executor.py b/vllm/v1/executor/multiproc_executor.py
+--- a/vllm/v1/executor/multiproc_executor.py
++++ b/vllm/v1/executor/multiproc_executor.py
+@@ -26,6 +26,7 @@ import cloudpickle
+ import torch
+ 
+ import vllm.envs as envs
++from vllm.logging_utils.without_content import ends_by_number, serving_begins
+ from vllm.config import VllmConfig
+ from vllm.distributed import destroy_distributed_environment, destroy_model_parallel
+ from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue
+@@ -994,6 +995,7 @@ class WorkerProc:
+         ).start()
+ 
+     @staticmethod
++    @ends_by_number
+     def worker_main(*args, **kwargs):
+         """Worker initialization and execution loops.
+         This runs a background process"""
+@@ -1082,6 +1084,8 @@ class WorkerProc:
+             ready_writer = None
+ 
+             start_watch_dog(f"worker_{rank}", vllm_config.watchdog_config, logger)
++            # From here on a failure is told by its cause, never its message (D39).
++            serving_begins()
+             worker.worker_busy_loop()
+ 
+         except Exception:

@@ -1,0 +1,41 @@
+diff --git a/vllm/multimodal/media/connector.py b/vllm/multimodal/media/connector.py
+--- a/vllm/multimodal/media/connector.py
++++ b/vllm/multimodal/media/connector.py
+@@ -158,6 +158,21 @@ def merge_media_io_kwargs(
+     return merged or None
+ 
+ 
++# Media arrive in the request (D18, the reference's patch 08): an image is a data URL or base64 in the request
++# body. A URL of any other scheme is refused before anything is fetched or opened, so this server is no path from
++# a caller's sandbox to any other host or to its own files. The refusal does not repeat the URL.
++MEDIA_IN_REQUEST_ONLY = (
++    "media must be sent in the request as a data URL (data:<mime>;base64,...): this server fetches no URL and "
++    "opens no file"
++)
++
++
++def _refuse_non_data_url() -> None:
++    from vllm.exceptions import VLLMValidationError
++
++    raise VLLMValidationError(MEDIA_IN_REQUEST_ONLY, parameter="url")
++
++
+ @MEDIA_CONNECTOR_REGISTRY.register("http")
+ class MediaConnector:
+     """Configuration values can be user-provided either by --media-io-kwargs or
+@@ -393,6 +408,7 @@ class MediaConnector:
+     ) -> _M:  # type: ignore[type-var]
+         if url[:5].lower() == "data:":
+             return self._load_data_url(url, media_io)
++        _refuse_non_data_url()
+ 
+         url_spec = parse_url(url)
+ 
+@@ -460,6 +476,7 @@ class MediaConnector:
+                 global_thread_pool, self._load_data_url, url, media_io
+             )
+             return await future
++        _refuse_non_data_url()
+ 
+         url_spec = parse_url(url)
+ 

@@ -1,0 +1,19 @@
+# Second reference: qwen_38_agent_setup, read for Inkling-2-Mini
+
+The owner added `BigBIueWhale/qwen_38_agent_setup` to the goal on 2026-11-27 (local clone `_ref/qwen_38_agent_setup`,
+read only, commit `061834c`): "nvfp4 is not enough. You also need *correct* TurboQuant 8KV4 *and* the actual weights
+of the nvfp4 might be no good (such as in my Qwen audit), not to mention we need vision at full quality, possibly."
+It serves Qwen3.8-27B on one RTX 5090 with vLLM. This file says what each of its decisions was for, and what the same
+question's answer is for Inkling-2-Mini. Read: `docs/qwen38-weight-quantization-audit.md`,
+`docs/qwen38-context-turboquant-audit.md`, `docs/qwen38-mathematical-correctness-audit.md`.
+
+| Their decision | Why they made it | For Inkling-2-Mini |
+|---|---|---|
+| Audit every tensor of the NVFP4 checkpoint against the official BF16 one (1,968 tensors: 798 direct, 233 FP8, 168 NVFP4, 32 KV scales; relative L2 0.027 for FP8, 0.108 for NVFP4). | Their NVFP4 weights are a third party's conversion (Unsloth) of Alibaba's BF16 release: the conversion could be wrong, and was. | No BF16 release exists and no conversion is in the path: the maker distributes NVFP4 and MXFP8 experts it trained quantized. The audit that can be made is made (D56): files, census against the maker's quantization config, format invariants of all 48 expert tensors, two independent readers equal. |
+| Repair 161 RMSNorm tensors byte for byte (`repair-offset-norms.py`). | The conversion round-tripped `1 + w` through BF16 and lost low bits. | Nothing to repair: 1,048 BF16 tensors are the maker's own bytes (pinned by hash, D1, D43). Inkling's norm weights are plain gains, and the served norms were measured against the oracle per layer (D10). |
+| A production-kernel unit on the worst NVFP4 matrix (M = 1, 17, 129) run in every image build. | The served GEMM is a binary (FlashInfer CUTLASS); only a measurement certifies it. | TML's expert kernels are measured on real activations of all 48 layer visits (D10: router top-8 equal for 100 % of tokens in 47 visits, outputs 0.27 to 0.67 % from the specification, activation quantizers bit for bit on 41,031 rows). Not run at image build: it needs the GPU the build does not have. |
+| TurboQuant K8V4 KV cache (FP8 keys, 4-bit values, 388 bytes a slot), with a byte-exact store and decode unit. | BF16 KV cannot hold the 262,144-token native context beside the weights on 32 GiB. | Not served (D58, the owner's decision): BF16 holds 1.40 native windows here, and a 4-bit cache is another computation than the trained one. Any quantized cache type is refused at load. |
+| No YaRN, native RoPE only; MRoPE positions proven against transformers. | Scaling changes the model below the native window too. | Inkling has relative positions with log scaling from 8,192, measured against the oracle at 12,288 tokens (D10); the window is the model's 131,072 (D12). |
+| The whole BF16 vision tower stays loaded; a strict image contract; probes for quality, aspect ratio, the context boundary and history. | Vision at the model's quality, never traded for cache. | The tower is BF16 and never resized; the card's whole range is served (D54) and proven at both ends against the fp32 reference (D57). |
+| One supported deployment, no fallback: any change of bytes, vLLM commit, GPU or cache type needs a new profile. | A silent fallback serves another model. | The same rule since D15: `vllm serve` takes no argument, plans are by GPU, the model's files are hashed at every start (D43), the cache type is refused if not BF16 (D58). |
+| What is proved is said apart from what is only measured or assumed. | An audit that claims equivalence it did not show is worse than none. | The same form in `docs/evidence.md` (run, measured, read); D56 says what the weights audit cannot say. |

@@ -1,0 +1,247 @@
+diff -ruN a/dist/core/compaction/compaction.js b/dist/core/compaction/compaction.js
+--- a/dist/core/compaction/compaction.js	2026-11-29 09:47:13.218466713 +0200
++++ b/dist/core/compaction/compaction.js	2026-11-29 09:47:13.219334786 +0200
+@@ -6,6 +6,7 @@
+  */
+ import { contentText, retryAssistantCall, uuidv7 } from "@earendil-works/pi-ai";
+ import { completeSimple } from "@earendil-works/pi-ai/compat";
++import { getInklingTokenCounter } from "@earendil-works/pi-ai/api/inkling-tokens";
+ import { convertToLlm } from "../messages.js";
+ import { buildSessionContext, sessionEntryToContextMessages, } from "../session-manager.js";
+ import { computeFileLists, createFileOps, extractFileOpsFromMessage, formatFileOperations, SUMMARIZATION_SYSTEM_PROMPT, serializeConversation, } from "./utils.js";
+@@ -186,6 +187,10 @@
+  * This is conservative (overestimates tokens).
+  */
+ export function estimateTokens(message) {
++    // Inkling: the exact count of the message as the server renders it, when the model's vocabulary is given.
++    const exact = getInklingTokenCounter();
++    if (exact)
++        return convertToLlm([message]).reduce((n, m) => n + exact.countMessage(m), 0);
+     let chars = 0;
+     switch (message.role) {
+         case "user": {
+diff -ruN a/node_modules/@earendil-works/pi-ai/dist/api/inkling-tokens.js b/node_modules/@earendil-works/pi-ai/dist/api/inkling-tokens.js
+--- a/node_modules/@earendil-works/pi-ai/dist/api/inkling-tokens.js	1970-01-01 02:00:00.000000000 +0200
++++ b/node_modules/@earendil-works/pi-ai/dist/api/inkling-tokens.js	2026-11-29 09:47:13.215570661 +0200
+@@ -0,0 +1,190 @@
++// Inkling: exact prompt token counts for Inkling-2 models served over OpenAI Chat Completions.
++//
++// Pi estimates a prompt at 4 characters per token. Inkling-2's tokenizer gives 2.9 characters per token on tool
++// output (bash) and 3.3 on file reads, so new content is undercounted by about a third. This module counts what the
++// server counts: each message rendered as Inkling-2's chat template renders it (the shape pi-ai's openai-completions
++// sends), tokenized with the model's own BPE vocabulary. It is used only when PI_INKLING_TOKENIZER names the model's
++// tiktoken vocabulary file (tiktoken/tokenizer.model in the model repository, 200,058 lines of "<base64> <rank>");
++// otherwise every caller keeps Pi's character estimate.
++import { readFileSync } from "node:fs";
++
++const PATTERN = String.raw`[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`;
++// The block Inkling-2's template puts before the first non-system message when no reasoning_effort is sent.
++const EFFORT_BLOCK = "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>";
++// Pi's own figure for an image (pi-ai utils/estimate.js); the template renders an image as 3 tokens, but a vision
++// server may expand it.
++const IMAGE_TOKENS = 1200;
++
++let counter;
++export function getInklingTokenCounter() {
++    if (counter !== undefined)
++        return counter;
++    counter = null;
++    const path = process.env.PI_INKLING_TOKENIZER;
++    if (!path)
++        return counter;
++    try {
++        counter = createCounter(readFileSync(path, "latin1"));
++    }
++    catch (error) {
++        console.error(`PI_INKLING_TOKENIZER: cannot load ${path}: ${error instanceof Error ? error.message : error}; using Pi's character estimate`);
++    }
++    return counter;
++}
++
++function createCounter(text) {
++    const ranks = new Map();
++    const specials = [];
++    for (let start = 0; start < text.length;) {
++        let end = text.indexOf("\n", start);
++        if (end < 0)
++            end = text.length;
++        const sp = text.indexOf(" ", start);
++        if (sp > start && sp < end) {
++            const bytes = Buffer.from(text.slice(start, sp), "base64").toString("latin1");
++            ranks.set(bytes, Number(text.slice(sp + 1, end)));
++            if (/^<\|[a-z0-9_]+\|>$/.test(bytes))
++                specials.push(bytes);
++        }
++        start = end + 1;
++    }
++    if (ranks.size < 100000 || !specials.includes("<|end_message|>"))
++        throw new Error(`not an Inkling-2 tiktoken vocabulary (${ranks.size} entries)`);
++    const pieceRe = new RegExp(PATTERN, "gu");
++    const specialRe = new RegExp(specials.sort((a, b) => b.length - a.length).map((s) => s.replace(/[|]/g, "\\|")).join("|"), "g");
++    const pieceCache = new Map();
++    function bpe(piece) {
++        if (ranks.has(piece))
++            return 1;
++        const hit = pieceCache.get(piece);
++        if (hit !== undefined)
++            return hit;
++        const parts = [];
++        for (let i = 0; i < piece.length; i++)
++            parts.push(piece[i]);
++        while (parts.length > 1) {
++            let best = Infinity;
++            let at = -1;
++            for (let i = 0; i < parts.length - 1; i++) {
++                const r = ranks.get(parts[i] + parts[i + 1]);
++                if (r !== undefined && r < best) {
++                    best = r;
++                    at = i;
++                }
++            }
++            if (at < 0)
++                break;
++            parts.splice(at, 2, parts[at] + parts[at + 1]);
++        }
++        if (pieceCache.size > 500000)
++            pieceCache.clear();
++        pieceCache.set(piece, parts.length);
++        return parts.length;
++    }
++    function ordinary(s) {
++        let n = 0;
++        for (const m of s.matchAll(pieceRe))
++            n += bpe(Buffer.from(m[0], "utf8").toString("latin1"));
++        return n;
++    }
++    // Added tokens are matched in the text first, as the server's tokenizer does.
++    function count(s) {
++        let n = 0;
++        let last = 0;
++        for (const m of s.matchAll(specialRe)) {
++            n += ordinary(s.slice(last, m.index)) + 1;
++            last = m.index + m[0].length;
++        }
++        return n + ordinary(s.slice(last));
++    }
++    const messageCache = new WeakMap();
++    function countMessage(message) {
++        if (typeof message !== "object" || message === null)
++            return 0;
++        const hit = messageCache.get(message);
++        if (hit !== undefined)
++            return hit;
++        const n = count(renderMessage(message)) + imageCount(message) * IMAGE_TOKENS;
++        messageCache.set(message, n);
++        return n;
++    }
++    // The system prompt, the tool declarations and the effort block: everything but the messages.
++    function countPrefix(systemPrompt, tools) {
++        let s = "";
++        if (tools && tools.length > 0) {
++            const specs = tools.map((t) => ({ description: t.description || "", name: t.name, parameters: t.parameters || {}, type: "function" }));
++            s += "<|message_system|>tool_declare<|content_xml|>" + pyJson(specs, true, ",", ":") + "<|end_message|>";
++        }
++        if (systemPrompt)
++            s += "<|message_system|><|content_text|>" + systemPrompt + "<|end_message|>";
++        return count(s + EFFORT_BLOCK);
++    }
++    return { count, countMessage, countPrefix };
++}
++
++function imageCount(message) {
++    return Array.isArray(message.content) ? message.content.filter((b) => b.type === "image").length : 0;
++}
++
++// A pi-ai message as openai-completions sends it, rendered by Inkling-2's chat template.
++function renderMessage(m) {
++    if (m.role === "user") {
++        if (typeof m.content === "string")
++            return "<|message_user|><|content_text|>" + m.content + "<|end_message|>";
++        let s = "";
++        for (const b of m.content)
++            if (b.type === "text")
++                s += "<|message_user|><|content_text|>" + b.text + "<|end_message|>";
++        return s;
++    }
++    if (m.role === "toolResult") {
++        const text = m.content.filter((b) => b.type === "text").map((b) => b.text).join("\n");
++        const body = text.length > 0 ? text : imageCount(m) > 0 ? "(see attached image)" : "(no tool output)";
++        return "<|message_tool|>" + m.toolName + "<|content_text|>" + body + "<|end_message|>";
++    }
++    if (m.role === "assistant") {
++        // transform-messages drops failed replies before they are sent
++        if (m.stopReason === "error" || m.stopReason === "aborted")
++            return "";
++        const thinking = m.content.filter((b) => b.type === "thinking" && b.thinking.trim().length > 0).map((b) => b.thinking).join("\n");
++        const text = m.content.filter((b) => b.type === "text" && b.text.trim().length > 0).map((b) => b.text).join("");
++        const calls = m.content.filter((b) => b.type === "toolCall");
++        // openai-completions sends no reply that has neither text nor a tool call (its reasoning alone is dropped)
++        if (!text && calls.length === 0)
++            return "";
++        let s = "";
++        if (thinking)
++            s += "<|message_model|><|content_thinking|>" + thinking + "<|end_message|>";
++        if (text)
++            s += "<|message_model|><|content_text|>" + text + "<|end_message|>";
++        for (const c of calls) {
++            const args = c.arguments && typeof c.arguments === "object" ? c.arguments : {};
++            const keys = Object.keys(args).filter((k) => args[k] !== undefined).sort(byCodepoint);
++            s += "<|message_model|>" + c.name + "<|content_invoke_tool_json|>" + '{"name":' + JSON.stringify(c.name) + ',"args":{' +
++                keys.map((k) => JSON.stringify(k) + ":" + pyJson(args[k], false, ",", ":")).join(",") + "}}<|end_message|>";
++        }
++        return s + "<|content_model_end_sampling|>";
++    }
++    return "";
++}
++
++// Python's json.dumps(ensure_ascii=False), which the server's template uses for tool calls and declarations.
++function pyJson(v, sortKeys, itemSep, keySep) {
++    if (v === null || v === undefined)
++        return "null";
++    if (typeof v === "boolean")
++        return v ? "true" : "false";
++    if (typeof v === "number")
++        return Number.isInteger(v) ? String(v) : String(v).replace(/e([+-])(\d)$/, "e$10$2");
++    if (typeof v === "string")
++        return JSON.stringify(v);
++    if (Array.isArray(v))
++        return "[" + v.map((x) => pyJson(x, sortKeys, itemSep, keySep)).join(itemSep) + "]";
++    let keys = Object.keys(v).filter((k) => v[k] !== undefined);
++    if (sortKeys)
++        keys = keys.sort(byCodepoint);
++    return "{" + keys.map((k) => JSON.stringify(k) + keySep + pyJson(v[k], sortKeys, itemSep, keySep)).join(itemSep) + "}";
++}
++function byCodepoint(a, b) {
++    return a < b ? -1 : a > b ? 1 : 0;
++}
+diff -ruN a/node_modules/@earendil-works/pi-ai/dist/utils/estimate.js b/node_modules/@earendil-works/pi-ai/dist/utils/estimate.js
+--- a/node_modules/@earendil-works/pi-ai/dist/utils/estimate.js	2026-11-29 09:47:13.211561193 +0200
++++ b/node_modules/@earendil-works/pi-ai/dist/utils/estimate.js	2026-11-29 09:47:13.212431164 +0200
+@@ -1,3 +1,4 @@
++import { getInklingTokenCounter } from "../api/inkling-tokens.js";
+ const CHARS_PER_TOKEN = 4;
+ const ESTIMATED_IMAGE_CHARS = 4800;
+ export function calculateContextTokens(usage) {
+@@ -26,6 +27,10 @@
+     return Math.ceil(estimateTextAndImageContentChars(content) / CHARS_PER_TOKEN);
+ }
+ export function estimateMessageTokens(message) {
++    // Inkling: the exact count of the message as the server renders it, when the model's vocabulary is given.
++    const exact = getInklingTokenCounter();
++    if (exact)
++        return exact.countMessage(message);
+     let chars = 0;
+     if (message.role === "user")
+         return estimateTextAndImageContentTokens(message.content);
+@@ -105,7 +110,10 @@
+             lastUsageIndex: estimate.lastUsageIndex,
+         };
+     }
+-    const prefixTokens = (context.systemPrompt ? estimateTextTokens(context.systemPrompt) : 0) + estimateToolsTokens(context.tools);
++    const exact = getInklingTokenCounter();
++    const prefixTokens = exact
++        ? exact.countPrefix(context.systemPrompt, context.tools)
++        : (context.systemPrompt ? estimateTextTokens(context.systemPrompt) : 0) + estimateToolsTokens(context.tools);
+     return {
+         tokens: estimate.tokens + prefixTokens,
+         usageTokens: estimate.usageTokens,

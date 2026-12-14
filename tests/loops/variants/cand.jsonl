@@ -1,0 +1,82 @@
+{"edit": "base", "loop": -0.007202275078478404, "ctx": -0.1617067862917817, "ok": -0.7465203727192172}
+{"cand": "base", "ctx_key": "oxvg-structural-selector-0", "rate": 0.625, "rep4": 1.0, "n": 16}
+{"cand": "base", "ctx_key": "valibot-recursive-schema-0", "rate": 0.5, "rep4": 0.5, "n": 16}
+{"cand": "base", "ctx_key": "oxvg-structural-selector-preserv__sp4p3bU#404", "rate": 0.875, "rep4": 0.875, "n": 16}
+{"cand": "base", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#122", "rate": 0.9375, "rep4": 0.9375, "n": 16}
+{"cand": "base", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#134", "rate": 0.9375, "rep4": 0.9375, "n": 16}
+{"cand": "base", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#145", "rate": 1.0, "rep4": 1.0, "n": 16}
+{"cand": "base", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#151", "rate": 1.0, "rep4": 1.0, "n": 16}
+{"cand": "base", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#160", "rate": 0.4375, "rep4": 0.4375, "n": 16}
+{"cand_ctx": "base", "ctx": {"Add static analysis to `participle` dete": -1.8963292552407462, "Bandit can suppress findings with inline": -1.032816068115703, "Clack's AutocompletePrompt only supports": -3.0950117780855093, "The etree library lacks XML diffing and ": -1.1353748069531027, "Add a `Merge(target plumbing.Hash, opts ": -1.1643775875291913, "httpx cannot currently parse multipart H": -1.0963345545367122, "Introduce a multiplexing layer over kcp-": -1.2463529284740973, "Introduce the **Atomic Signal Selector E": -0.9250356764265667}}
+{"cand": "trained + heads x0.5", "ctx_key": "oxvg-structural-selector-0", "rate": 0.0625, "rep4": 0.3125, "n": 16}
+{"cand": "trained + heads x0.5", "ctx_key": "valibot-recursive-schema-0", "rate": 0.1875, "rep4": 0.25, "n": 16}
+{"cand": "trained + heads x0.5", "ctx_key": "oxvg-structural-selector-preserv__sp4p3bU#404", "rate": 0.0, "rep4": 0.0, "n": 16}
+{"cand": "trained + heads x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#122", "rate": 0.125, "rep4": 0.75, "n": 16}
+{"cand": "trained + heads x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#134", "rate": 0.25, "rep4": 0.6875, "n": 16}
+{"cand": "trained + heads x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#145", "rate": 0.75, "rep4": 0.625, "n": 16}
+{"cand": "trained + heads x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#151", "rate": 1.0, "rep4": 1.0, "n": 16}
+{"cand": "trained + heads x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#160", "rate": 0.0, "rep4": 0.0, "n": 16}
+{"cand_ctx": "trained + heads x0.5", "ctx": {"Add static analysis to `participle` dete": -1.9292634489968508, "Bandit can suppress findings with inline": -1.0407551993614903, "Clack's AutocompletePrompt only supports": -3.1491430278233525, "The etree library lacks XML diffing and ": -1.1306489020215365, "Add a `Merge(target plumbing.Hash, opts ": -1.2300577967101747, "httpx cannot currently parse multipart H": -1.1096322969864836, "Introduce a multiplexing layer over kcp-": -1.176263023653328, "Introduce the **Atomic Signal Selector E": -0.9481999792721812}}
+{"cand": "trained", "ctx_key": "oxvg-structural-selector-0", "rate": 0.375, "rep4": 0.9375, "n": 16}
+{"cand": "trained", "ctx_key": "valibot-recursive-schema-0", "rate": 0.0625, "rep4": 0.625, "n": 16}
+{"cand": "trained", "ctx_key": "oxvg-structural-selector-preserv__sp4p3bU#404", "rate": 0.375, "rep4": 0.8125, "n": 16}
+{"cand": "trained", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#122", "rate": 0.375, "rep4": 1.0, "n": 16}
+{"cand": "trained", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#134", "rate": 0.5, "rep4": 1.0, "n": 16}
+{"cand": "trained", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#145", "rate": 0.625, "rep4": 0.875, "n": 16}
+{"cand": "trained", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#151", "rate": 0.6875, "rep4": 1.0, "n": 16}
+{"cand": "trained", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#160", "rate": 0.0625, "rep4": 0.4375, "n": 16}
+{"cand_ctx": "trained", "ctx": {"Add static analysis to `participle` dete": -1.7694100263999555, "Bandit can suppress findings with inline": -1.0058849579318483, "Clack's AutocompletePrompt only supports": -2.882054547214915, "The etree library lacks XML diffing and ": -1.0854070882984497, "Add a `Merge(target plumbing.Hash, opts ": -1.1733786684195973, "httpx cannot currently parse multipart H": -1.084545870181184, "Introduce a multiplexing layer over kcp-": -1.125122595515727, "Introduce the **Atomic Signal Selector E": -0.8646179887494989}}
+{"cand": "loop top16 off", "ctx_key": "oxvg-structural-selector-0", "rate": 0.4375, "rep4": 1.0, "n": 16}
+{"cand": "loop top16 off", "ctx_key": "valibot-recursive-schema-0", "rate": 0.4375, "rep4": 0.375, "n": 16}
+{"cand": "loop top16 off", "ctx_key": "oxvg-structural-selector-preserv__sp4p3bU#404", "rate": 0.875, "rep4": 0.9375, "n": 16}
+{"cand": "loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#122", "rate": 0.375, "rep4": 0.9375, "n": 16}
+{"cand": "loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#134", "rate": 0.3125, "rep4": 1.0, "n": 16}
+{"cand": "loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#145", "rate": 1.0, "rep4": 1.0, "n": 16}
+{"cand": "loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#151", "rate": 1.0, "rep4": 1.0, "n": 16}
+{"cand": "loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#160", "rate": 0.25, "rep4": 0.1875, "n": 16}
+{"cand_ctx": "loop top16 off", "ctx": {"Add static analysis to `participle` dete": -1.8769723708406048, "Bandit can suppress findings with inline": -1.043819775950629, "Clack's AutocompletePrompt only supports": -3.1264138975929767, "The etree library lacks XML diffing and ": -1.139811318444566, "Add a `Merge(target plumbing.Hash, opts ": -1.1602572423235427, "httpx cannot currently parse multipart H": -1.0971545237757012, "Introduce a multiplexing layer over kcp-": -1.2857526968628155, "Introduce the **Atomic Signal Selector E": -0.9300272913910853}}
+{"cand": "trained + loop top16 off", "ctx_key": "oxvg-structural-selector-0", "rate": 0.0, "rep4": 0.8125, "n": 16}
+{"cand": "trained + loop top16 off", "ctx_key": "valibot-recursive-schema-0", "rate": 0.1875, "rep4": 0.4375, "n": 16}
+{"cand": "trained + loop top16 off", "ctx_key": "oxvg-structural-selector-preserv__sp4p3bU#404", "rate": 0.1875, "rep4": 0.8125, "n": 16}
+{"cand": "trained + loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#122", "rate": 0.125, "rep4": 1.0, "n": 16}
+{"cand": "trained + loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#134", "rate": 0.125, "rep4": 1.0, "n": 16}
+{"cand": "trained + loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#145", "rate": 0.4375, "rep4": 0.875, "n": 16}
+{"cand": "trained + loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#151", "rate": 0.6875, "rep4": 1.0, "n": 16}
+{"cand": "trained + loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#160", "rate": 0.0625, "rep4": 0.125, "n": 16}
+{"cand_ctx": "trained + loop top16 off", "ctx": {"Add static analysis to `participle` dete": -1.8004780277571797, "Bandit can suppress findings with inline": -1.023076093020874, "Clack's AutocompletePrompt only supports": -2.8476314242014618, "The etree library lacks XML diffing and ": -1.0450702974767392, "Add a `Merge(target plumbing.Hash, opts ": -1.162726952763721, "httpx cannot currently parse multipart H": -1.0854863349464474, "Introduce a multiplexing layer over kcp-": -1.1696548096876165, "Introduce the **Atomic Signal Selector E": -0.8875178341996522}}
+{"cand": "trained + loop top16 x0.5", "ctx_key": "oxvg-structural-selector-0", "rate": 0.0625, "rep4": 0.9375, "n": 16}
+{"cand": "trained + loop top16 x0.5", "ctx_key": "valibot-recursive-schema-0", "rate": 0.125, "rep4": 0.5625, "n": 16}
+{"cand": "trained + loop top16 x0.5", "ctx_key": "oxvg-structural-selector-preserv__sp4p3bU#404", "rate": 0.1875, "rep4": 0.8125, "n": 16}
+{"cand": "trained + loop top16 x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#122", "rate": 0.125, "rep4": 0.9375, "n": 16}
+{"cand": "trained + loop top16 x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#134", "rate": 0.375, "rep4": 0.875, "n": 16}
+{"cand": "trained + loop top16 x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#145", "rate": 0.8125, "rep4": 0.8125, "n": 16}
+{"cand": "trained + loop top16 x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#151", "rate": 0.8125, "rep4": 1.0, "n": 16}
+{"cand": "trained + loop top16 x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#160", "rate": 0.0625, "rep4": 0.5625, "n": 16}
+{"cand_ctx": "trained + loop top16 x0.5", "ctx": {"Add static analysis to `participle` dete": -1.7509160444205938, "Bandit can suppress findings with inline": -1.0018239200291956, "Clack's AutocompletePrompt only supports": -2.878451064095918, "The etree library lacks XML diffing and ": -1.0575012742019139, "Add a `Merge(target plumbing.Hash, opts ": -1.1775793434063306, "httpx cannot currently parse multipart H": -1.080193398323515, "Introduce a multiplexing layer over kcp-": -1.1554429278779632, "Introduce the **Atomic Signal Selector E": -0.8587315972709159}}
+{"cand": "trained + ratio top16 off", "ctx_key": "oxvg-structural-selector-0", "rate": 0.125, "rep4": 0.875, "n": 16}
+{"cand": "trained + ratio top16 off", "ctx_key": "valibot-recursive-schema-0", "rate": 0.0625, "rep4": 0.5, "n": 16}
+{"cand": "trained + ratio top16 off", "ctx_key": "oxvg-structural-selector-preserv__sp4p3bU#404", "rate": 0.125, "rep4": 0.625, "n": 16}
+{"cand": "trained + ratio top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#122", "rate": 0.0, "rep4": 0.9375, "n": 16}
+{"cand": "trained + ratio top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#134", "rate": 0.125, "rep4": 1.0, "n": 16}
+{"cand": "trained + ratio top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#145", "rate": 0.75, "rep4": 1.0, "n": 16}
+{"cand": "trained + ratio top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#151", "rate": 0.5625, "rep4": 1.0, "n": 16}
+{"cand": "trained + ratio top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#160", "rate": 0.0625, "rep4": 0.4375, "n": 16}
+{"cand_ctx": "trained + ratio top16 off", "ctx": {"Add static analysis to `participle` dete": -1.7761073120851714, "Bandit can suppress findings with inline": -0.9917178592331055, "Clack's AutocompletePrompt only supports": -2.8431671880589566, "The etree library lacks XML diffing and ": -1.0360617128189875, "Add a `Merge(target plumbing.Hash, opts ": -1.1950071898724786, "httpx cannot currently parse multipart H": -1.085132124548674, "Introduce a multiplexing layer over kcp-": -1.097551511055792, "Introduce the **Atomic Signal Selector E": -0.8438530019885155}}
+{"cand": "loop top64 x0.5", "ctx_key": "oxvg-structural-selector-0", "rate": 0.5, "rep4": 0.9375, "n": 16}
+{"cand": "loop top64 x0.5", "ctx_key": "valibot-recursive-schema-0", "rate": 0.625, "rep4": 0.625, "n": 16}
+{"cand": "loop top64 x0.5", "ctx_key": "oxvg-structural-selector-preserv__sp4p3bU#404", "rate": 0.8125, "rep4": 0.8125, "n": 16}
+{"cand": "loop top64 x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#122", "rate": 0.5625, "rep4": 0.75, "n": 16}
+{"cand": "loop top64 x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#134", "rate": 0.9375, "rep4": 1.0, "n": 16}
+{"cand": "loop top64 x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#145", "rate": 1.0, "rep4": 1.0, "n": 16}
+{"cand": "loop top64 x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#151", "rate": 1.0, "rep4": 1.0, "n": 16}
+{"cand": "loop top64 x0.5", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#160", "rate": 0.4375, "rep4": 0.4375, "n": 16}
+{"cand_ctx": "loop top64 x0.5", "ctx": {"Add static analysis to `participle` dete": -1.7944689016136612, "Bandit can suppress findings with inline": -1.0107217817463812, "Clack's AutocompletePrompt only supports": -2.9278834312210082, "The etree library lacks XML diffing and ": -1.0482033721735649, "Add a `Merge(target plumbing.Hash, opts ": -1.1746963517577087, "httpx cannot currently parse multipart H": -1.0932145177801496, "Introduce a multiplexing layer over kcp-": -1.1335280626191528, "Introduce the **Atomic Signal Selector E": -0.8677496810614116}}
+{"cand": "trained + heads x0.5 + loop top16 off", "ctx_key": "oxvg-structural-selector-0", "rate": 0.0, "rep4": 0.375, "n": 16}
+{"cand": "trained + heads x0.5 + loop top16 off", "ctx_key": "valibot-recursive-schema-0", "rate": 0.125, "rep4": 0.125, "n": 16}
+{"cand": "trained + heads x0.5 + loop top16 off", "ctx_key": "oxvg-structural-selector-preserv__sp4p3bU#404", "rate": 0.0, "rep4": 0.0, "n": 16}
+{"cand": "trained + heads x0.5 + loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#122", "rate": 0.0, "rep4": 0.375, "n": 16}
+{"cand": "trained + heads x0.5 + loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#134", "rate": 0.125, "rep4": 0.625, "n": 16}
+{"cand": "trained + heads x0.5 + loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#145", "rate": 0.5, "rep4": 0.8125, "n": 16}
+{"cand": "trained + heads x0.5 + loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#151", "rate": 0.875, "rep4": 0.875, "n": 16}
+{"cand": "trained + heads x0.5 + loop top16 off", "ctx_key": "valibot-recursive-schema-composi__zqnC87f#160", "rate": 0.0625, "rep4": 0.0625, "n": 16}
+{"cand_ctx": "trained + heads x0.5 + loop top16 off", "ctx": {"Add static analysis to `participle` dete": -1.8971247532968158, "Bandit can suppress findings with inline": -1.03875123528046, "Clack's AutocompletePrompt only supports": -3.130492616074416, "The etree library lacks XML diffing and ": -1.1481860151955245, "Add a `Merge(target plumbing.Hash, opts ": -1.2427750031098228, "httpx cannot currently parse multipart H": -1.1118581128724143, "Introduce a multiplexing layer over kcp-": -1.1679650457341115, "Introduce the **Atomic Signal Selector E": -0.944317500264904}}

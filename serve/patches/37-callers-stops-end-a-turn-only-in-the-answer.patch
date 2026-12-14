@@ -1,0 +1,203 @@
+diff --git a/vllm/entrypoints/answer_stops.py b/vllm/entrypoints/answer_stops.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/entrypoints/answer_stops.py
+@@ -0,0 +1,32 @@
++# SPDX-License-Identifier: Apache-2.0
++"""A caller's stops end a turn only in its visible answer (D52; the reference's patches 72, 89).
++
++vLLM ends a request at a caller's stop token id or stop string wherever it turns up: in the model's thinking, in a
++message header, inside a tool call's JSON. The turn then ends with no answer, or with half a call. On the chat routes
++(Chat Completions, Responses, Messages) the caller's stops are marked here, and the engine's own stop check and its
++detokenizer's stop-string check count them only where Inkling's answer block is open: after `<|content_text|>` and
++before the next framing token. The model's own end tokens are untouched. Completions, which has no answer, is served
++as vLLM serves it.
++"""
++from functools import lru_cache
++from typing import Any
++
++from vllm.parser.inkling import INKLING_CONTROL_TOKENS
++from vllm.renderers.inkling_encoding import CONTENT_TEXT
++
++
++@lru_cache(maxsize=4)
++def _framing(tokenizer: Any) -> tuple[list[int], list[int]]:
++    vocab = tokenizer.get_vocab()
++    opening = [vocab[CONTENT_TEXT]]
++    closing = sorted(vocab[t] for t in INKLING_CONTROL_TOKENS if t in vocab and t != CONTENT_TEXT)
++    return opening, closing
++
++
++def mark_answer_stops(params: Any, caller_stop_token_ids: list[int] | None, tokenizer: Any) -> None:
++    """Mark a chat request's sampling params so the caller's stops count only in the open answer."""
++    ids = list(caller_stop_token_ids or ())
++    if not ids and not params.stop:
++        return
++    opening, closing = _framing(tokenizer)
++    params.answer_stops = {"ids": ids, "open": opening, "close": closing}
+diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -74,6 +74,7 @@ from vllm.renderers.chat_utils import (
+ from vllm.renderers.online_renderer import OnlineRenderer
+ from vllm.renderers.params import TokenizeParams
+ from vllm.sampling_params import BeamSearchParams, SamplingParams
++from vllm.entrypoints.answer_stops import mark_answer_stops
+ from vllm.tokenizers import TokenizerLike
+ from vllm.utils.collection_utils import as_list
+ from vllm.utils.gc_utils import untracked_list
+@@ -387,6 +388,7 @@ class OpenAIServingChat(GenerateBaseServing):
+                     self.default_sampling_params,
+                 )
+                 await self._admit_grammar(sampling_params)
++                mark_answer_stops(sampling_params, request.stop_token_ids, tokenizer)
+ 
+             self._log_inputs(
+                 sub_request_id,
+diff --git a/vllm/entrypoints/openai/responses/serving.py b/vllm/entrypoints/openai/responses/serving.py
+--- a/vllm/entrypoints/openai/responses/serving.py
++++ b/vllm/entrypoints/openai/responses/serving.py
+@@ -21,6 +21,7 @@ from openai.types.responses.response_output_text import Logprob, LogprobTopLogpr
+ from pydantic import TypeAdapter
+ 
+ from vllm import envs
++from vllm.entrypoints.answer_stops import mark_answer_stops
+ from vllm.entrypoints import served_fields
+ from vllm.entrypoints.kv_scope import KV_SCOPES
+ from vllm.config.utils import replace
+@@ -442,6 +443,7 @@ class OpenAIServingResponses(GenerateBaseServing):
+                 default_max_tokens, self.default_sampling_params
+             )
+             await self._admit_grammar(sampling_params)
++            mark_answer_stops(sampling_params, request.stop_token_ids, self.renderer.tokenizer)
+ 
+             trace_headers = (
+                 None
+diff --git a/vllm/sampling_params.py b/vllm/sampling_params.py
+--- a/vllm/sampling_params.py
++++ b/vllm/sampling_params.py
+@@ -433,6 +433,12 @@ class SamplingParams(
+     """Arbitrary additional args, that can be used by custom sampling
+     implementations, plugins, etc. Not used by any in-tree sampling
+     implementations."""
++    answer_stops: dict[str, list[int]] | None = None
++    """Set by the chat routes when the caller gave stops (D52): `ids`, the
++    caller's stop token ids; `open`, the tokens that open the visible answer;
++    `close`, the tokens after which it is not open. With it, a caller's stop id
++    or stop string ends the turn only where it falls in an open answer: in the
++    model's thinking, a header or a tool call it ends nothing."""
+     # Fields used for bad words
+     bad_words: list[str] | None = None
+     """Words that are not allowed to be generated. More precisely, only the
+diff --git a/vllm/v1/core/sched/utils.py b/vllm/v1/core/sched/utils.py
+--- a/vllm/v1/core/sched/utils.py
++++ b/vllm/v1/core/sched/utils.py
+@@ -106,7 +106,18 @@ def check_stop(request: Request, max_model_len: int) -> bool:
+         request.status = RequestStatus.FINISHED_STOPPED
+         return True
+ 
+-    if last_token_id in sampling_params.stop_token_ids_set:
++    # A caller's stop id counts only where the visible answer was open before
++    # this token (D52); the model's own stop ids count anywhere.
++    answer_stops = sampling_params.answer_stops
++    counts = True
++    if answer_stops is not None:
++        counts = request.answer_open or last_token_id not in answer_stops["ids"]
++        if last_token_id in answer_stops["open"]:
++            request.answer_open = True
++        elif last_token_id in answer_stops["close"]:
++            request.answer_open = False
++
++    if counts and last_token_id in sampling_params.stop_token_ids_set:
+         request.status = RequestStatus.FINISHED_STOPPED
+         request.stop_reason = last_token_id
+         return True
+diff --git a/vllm/v1/engine/detokenizer.py b/vllm/v1/engine/detokenizer.py
+--- a/vllm/v1/engine/detokenizer.py
++++ b/vllm/v1/engine/detokenizer.py
+@@ -135,6 +135,11 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
+         else:
+             self.stop_buffer_length = 0
+         self._last_output_text_offset: int = 0
++        # Stop strings count only in the open visible answer (D52): whether it
++        # is open at the last token, and where in the text it began.
++        self.answer_stops = params.answer_stops if self.stop else None
++        self._answer_open = False
++        self._answer_from = 0
+ 
+         # Generation data
+         self.output_text = ""
+@@ -163,11 +168,25 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
+         first_new_token_index = len(self.token_ids)
+         # Output text offsets at the boundaries of the new tokens.
+         token_offsets = [len(self.output_text)] if self.stop else None
++        # The stretches of this text that are open answer: [from, to) offsets.
++        answer_parts: list[tuple[int, int]] = []
++        answer_stops = self.answer_stops
+         for new_token_id in new_token_ids:
+             self.token_ids.append(new_token_id)
++            if answer_stops is not None and self._answer_open and (
++                new_token_id in answer_stops["close"]
++                or new_token_id in answer_stops["open"]
++            ):
++                answer_parts.append((self._answer_from, len(self.output_text)))
++                self._answer_open = False
+             self.output_text += self.decode_next(new_token_id)
++            if answer_stops is not None and new_token_id in answer_stops["open"]:
++                self._answer_open = True
++                self._answer_from = len(self.output_text)
+             if token_offsets is not None:
+                 token_offsets.append(len(self.output_text))
++        if answer_stops is not None and self._answer_open:
++            answer_parts.append((self._answer_from, len(self.output_text)))
+ 
+         if skipped_stop_token_id is not None:
+             # Cleanup after skipping detokenization.
+@@ -180,12 +199,29 @@ class BaseIncrementalDetokenizer(IncrementalDetokenizer, ABC):
+         if token_offsets is not None and self.num_output_tokens() > self.min_tokens:
+             # Support min_tokens, see https://github.com/vllm-project/vllm/pull/22014
+             stop_check_offset = token_offsets[max(self.min_tokens - num_prev_tokens, 0)]
+-            stop = check_stop_strings(
+-                output_text=self.output_text,
+-                new_char_count=len(self.output_text) - stop_check_offset,
+-                stop=self.stop,
+-                include_in_output=self.include_stop_str_in_output,
+-            )
++            if answer_stops is None:
++                stop = check_stop_strings(
++                    output_text=self.output_text,
++                    new_char_count=len(self.output_text) - stop_check_offset,
++                    stop=self.stop,
++                    include_in_output=self.include_stop_str_in_output,
++                )
++            else:
++                stop = None
++                for part_from, part_to in answer_parts:
++                    if part_to <= max(part_from, stop_check_offset):
++                        continue
++                    found = check_stop_strings(
++                        output_text=self.output_text[part_from:part_to],
++                        new_char_count=part_to - max(part_from, stop_check_offset),
++                        stop=self.stop,
++                        include_in_output=self.include_stop_str_in_output,
++                    )
++                    if found is not None:
++                        # Offsets of the whole text; what follows this stretch goes too.
++                        cut = part_to if found[1] == -1 else part_from + found[1]
++                        stop = (found[0], cut)
++                        break
+             if stop is not None:
+                 stop_string, truncate_to = stop
+                 stop_end = len(self.output_text) if truncate_to == -1 else truncate_to
+diff --git a/vllm/v1/request.py b/vllm/v1/request.py
+--- a/vllm/v1/request.py
++++ b/vllm/v1/request.py
+@@ -104,6 +104,8 @@ class Request:
+         self.status = RequestStatus.WAITING
+         self.events: list[EngineCoreEvent] = []
+         self.stop_reason: int | str | None = None
++        # Whether the visible answer is open at the last output token (D52).
++        self.answer_open = False
+ 
+         # P/D: Connector-specific KV transfer parameters.
+         self.kv_transfer_params: dict[str, Any] | None = None

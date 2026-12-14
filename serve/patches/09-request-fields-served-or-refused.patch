@@ -1,0 +1,145 @@
+diff --git a/vllm/entrypoints/cli/inkling_serve.py b/vllm/entrypoints/cli/inkling_serve.py
+--- a/vllm/entrypoints/cli/inkling_serve.py
++++ b/vllm/entrypoints/cli/inkling_serve.py
+@@ -82,6 +82,8 @@ CONTENT_SWITCHES = (
+      "vLLM then logs the body of every response"),
+     ("VLLM_SERVER_DEV_MODE", lambda v: v.strip() not in ("", "0"),
+      "vLLM then logs each refused request's traceback, the request's values in it"),
++    ("VLLM_ENABLE_RESPONSES_API_STORE", lambda v: v.strip() not in ("", "0"),
++     "Responses would then be kept in the server's memory, conversations in them (D22)"),
+     ("VLLM_USE_RUST_FRONTEND", lambda v: v.strip() not in ("", "0"),
+      "the Rust frontend is not this server's (D4)"),
+     ("CUDA_ENABLE_COREDUMP_ON_EXCEPTION", lambda v: v.strip() not in ("", "0"),
+diff --git a/vllm/entrypoints/generate/base/serving.py b/vllm/entrypoints/generate/base/serving.py
+--- a/vllm/entrypoints/generate/base/serving.py
++++ b/vllm/entrypoints/generate/base/serving.py
+@@ -9,6 +9,7 @@ from fastapi import Request
+ 
+ from vllm import RequestOutput
+ from vllm.exceptions import VLLMValidationError
++from vllm.entrypoints import served_fields
+ from vllm.entrypoints.kv_scope import check_kv_scope, line_of_work
+ from vllm.engine.protocol import EngineClient
+ from vllm.entrypoints.generate.base.protocol import (
+@@ -236,6 +237,7 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
+         ``kv_scope`` (``vllm.entrypoints.kv_scope``, D19). Every generation request carries a kv_scope; any other
+         session identity it gives (the ``session_id`` field, the X-Session-ID header, ``vllm_xargs.session_id``)
+         must name the same ID, or the request is refused."""
++        served_fields.check(request)
+         scope = check_kv_scope(getattr(request, "kv_scope", None))
+         others = [
+             getattr(request, "session_id", None),
+diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -12,6 +12,7 @@ from typing import Any, Final, cast
+ from fastapi import Request
+ 
+ from vllm.exceptions import VLLMValidationError
++from vllm.entrypoints import served_fields
+ from vllm.entrypoints.kv_scope import KV_SCOPES
+ from vllm.engine.protocol import EngineClient
+ from vllm.entrypoints.generate.base.protocol import (
+@@ -300,6 +301,8 @@ class OpenAIServingChat(GenerateBaseServing):
+         for the API specification. This API mimics the OpenAI
+         Chat Completion API.
+         """
++        # The fields this server refuses are refused first, before anything reads them (D22).
++        served_fields.check(request)
+         # An empty `messages` list would otherwise pass validation and only
+         # raise an IndexError in get_chat_request_role() after a full
+         # generation. Reject it before any work is scheduled. This is checked
+diff --git a/vllm/entrypoints/openai/completion/serving.py b/vllm/entrypoints/openai/completion/serving.py
+--- a/vllm/entrypoints/openai/completion/serving.py
++++ b/vllm/entrypoints/openai/completion/serving.py
+@@ -11,6 +11,7 @@ from typing import cast
+ 
+ from fastapi import Request
+ 
++from vllm.entrypoints import served_fields
+ from vllm.entrypoints.kv_scope import KV_SCOPES
+ from vllm.engine.protocol import EngineClient
+ from vllm.entrypoints.generate.base.protocol import (
+@@ -203,6 +204,8 @@ class OpenAIServingCompletion(GenerateBaseServing):
+ 
+         NOTE: suffix is only supported by models that implement FIM rendering.
+         """
++        # The fields this server refuses are refused first, before anything reads them (D22).
++        served_fields.check(request)
+         return await self._with_kv_transfer_rejection_cleanup(
+             self._create_completion(request, raw_request), request, raw_request
+         )
+diff --git a/vllm/entrypoints/openai/responses/serving.py b/vllm/entrypoints/openai/responses/serving.py
+--- a/vllm/entrypoints/openai/responses/serving.py
++++ b/vllm/entrypoints/openai/responses/serving.py
+@@ -21,6 +21,7 @@ from openai.types.responses.response_output_text import Logprob, LogprobTopLogpr
+ from pydantic import TypeAdapter
+ 
+ from vllm import envs
++from vllm.entrypoints import served_fields
+ from vllm.entrypoints.kv_scope import KV_SCOPES
+ from vllm.config.utils import replace
+ from vllm.engine.protocol import EngineClient
+@@ -316,6 +317,8 @@ class OpenAIServingResponses(GenerateBaseServing):
+         | ResponsesResponse
+         | ErrorResponse
+     ):
++        # The fields this server refuses are refused first, before anything reads them (D22).
++        served_fields.check(request)
+         return await self._with_kv_transfer_rejection_cleanup(
+             self._create_responses(request, raw_request), request, raw_request
+         )
+diff --git a/vllm/entrypoints/served_fields.py b/vllm/entrypoints/served_fields.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/entrypoints/served_fields.py
+@@ -0,0 +1,49 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Request fields this server does not serve, refused by name (D22; the reference's patch 20).
++
++A field that would change what the model is shown (another template, other renderer arguments, a continued
++assistant message, a client's own token ids or embeddings in place of the rendered prompt, a prompt cut to a
++length) is refused: the prompt is
++the maker's renderer's (D13), and a field that changes it would serve a prompt the model was never trained on
++without saying so. So are the fields that would hold a request beyond its line of work (stored or background
++Responses, a previous response's id) and the ones that bypass the cache or the scheduler's order (prompt logprobs,
++a priority other than 0, KV transfer parameters). Each refusal names the field and what to send instead, never its
++value.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++from vllm.exceptions import VLLMValidationError
++
++# (field, is the value served?, what to send instead)
++RULES: tuple[tuple[str, Any, str], ...] = (
++    ("chat_template", lambda v: v is None,
++     "the prompt is rendered by the model's own renderer; send no chat_template"),
++    ("chat_template_kwargs", lambda v: not v or set(v) <= {"reasoning_effort"},
++     "the renderer takes reasoning_effort alone; send reasoning_effort (or the reasoning object) instead"),
++    ("continue_final_message", lambda v: not v,
++     "a partial assistant message is not continued; send the conversation ending with a user or tool message"),
++    ("add_generation_prompt", lambda v: v is None or v is True,
++     "every request is answered as the model's next turn; leave add_generation_prompt unset"),
++    ("documents", lambda v: not v, "send documents as message content"),
++    ("mm_processor_kwargs", lambda v: not v, "images are processed as the model's processor makes them"),
++    ("prompt_embeds", lambda v: v is None, "send the prompt as text"),
++    ("truncate_prompt_tokens", lambda v: v is None,
++     "a prompt is never cut; send a conversation that fits the window"),
++    ("truncation", lambda v: v is None or v == "disabled",
++     "a prompt is never cut; send a conversation that fits the window, with truncation disabled"),
++    ("prompt_logprobs", lambda v: v is None, "prompt logprobs are not served"),
++    ("kv_transfer_params", lambda v: v is None, "KV transfer parameters are not served"),
++    ("ec_transfer_params", lambda v: v is None, "encoder cache transfer parameters are not served"),
++    ("priority", lambda v: not v, "every request is scheduled in arrival order; send no priority"),
++    ("previous_response_id", lambda v: v is None, "no response is stored; send the conversation whole"),
++    ("background", lambda v: not v, "background responses are not served; send the request and read the answer"),
++)
++
++
++def check(request: Any) -> None:
++    for field, served, instead in RULES:
++        if field in getattr(type(request), "model_fields", {}) and not served(getattr(request, field, None)):
++            raise VLLMValidationError(f"{field} is not served here: {instead}", parameter=field)

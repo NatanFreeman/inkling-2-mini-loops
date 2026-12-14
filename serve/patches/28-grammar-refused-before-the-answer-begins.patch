@@ -1,0 +1,84 @@
+diff --git a/vllm/entrypoints/generate/base/serving.py b/vllm/entrypoints/generate/base/serving.py
+--- a/vllm/entrypoints/generate/base/serving.py
++++ b/vllm/entrypoints/generate/base/serving.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import inspect
+ import json
+ from collections.abc import Awaitable
+ from http import HTTPStatus
+@@ -228,6 +229,19 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
+             return value
+         return None
+ 
++    async def _admit_grammar(self, params) -> None:
++        """A request's grammar, read and compiled by a helper process (D41), before
++        anything is answered (D44; the reference's patch 83): a grammar the server
++        refuses is the request's 400, and a busy pool its 503, as the HTTP status,
++        never an error event after a streamed answer's headers. The engine's own
++        admission then finds it read."""
++        processor = getattr(self.engine_client, "input_processor", None)
++        reading = getattr(processor, "validate_grammar_async", None)
++        if reading is not None:
++            result = reading(params)
++            if inspect.isawaitable(result):
++                await result
++
+     @staticmethod
+     def _get_session_id(
+         request: ChatCompletionRequest | CompletionRequest | ResponsesRequest,
+diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -386,6 +386,7 @@ class OpenAIServingChat(GenerateBaseServing):
+                     max_tokens,
+                     self.default_sampling_params,
+                 )
++                await self._admit_grammar(sampling_params)
+ 
+             self._log_inputs(
+                 sub_request_id,
+diff --git a/vllm/entrypoints/openai/completion/serving.py b/vllm/entrypoints/openai/completion/serving.py
+--- a/vllm/entrypoints/openai/completion/serving.py
++++ b/vllm/entrypoints/openai/completion/serving.py
+@@ -261,6 +261,7 @@ class OpenAIServingCompletion(GenerateBaseServing):
+                     max_tokens,
+                     self.default_sampling_params,
+                 )
++                await self._admit_grammar(sampling_params)
+ 
+             request_id_item = f"{request_id}-{i}"
+ 
+diff --git a/vllm/entrypoints/openai/responses/serving.py b/vllm/entrypoints/openai/responses/serving.py
+--- a/vllm/entrypoints/openai/responses/serving.py
++++ b/vllm/entrypoints/openai/responses/serving.py
+@@ -441,6 +441,7 @@ class OpenAIServingResponses(GenerateBaseServing):
+             sampling_params = request.to_sampling_params(
+                 default_max_tokens, self.default_sampling_params
+             )
++            await self._admit_grammar(sampling_params)
+ 
+             trace_headers = (
+                 None
+diff --git a/vllm/v1/structured_output/backend_xgrammar.py b/vllm/v1/structured_output/backend_xgrammar.py
+--- a/vllm/v1/structured_output/backend_xgrammar.py
++++ b/vllm/v1/structured_output/backend_xgrammar.py
+@@ -527,6 +527,17 @@ def _grammar_reads(sampling_params: SamplingParams) -> list[_Read]:
+ 
+     if so_params.structural_tag:
+         check_json_nesting(so_params.structural_tag, structural_tag=True)
++        # What is checked without xgrammar's native code, here where a request is
++        # validated: the tag is JSON, and a new-style tag fits xgrammar's own
++        # (Python) model of one. The native read is the helper's (D41).
++        try:
++            s_tag = json.loads(so_params.structural_tag)
++            if not isinstance(s_tag, dict):
++                raise ValueError("not an object")
++            if "structures" not in s_tag:
++                xgr.StructuralTag.model_validate(s_tag)
++        except Exception as e:
++            raise VLLMValidationError("Invalid structural tag specification.") from e
+         return [
+             _Read(
+                 "structural_tag",

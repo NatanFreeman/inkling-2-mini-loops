@@ -1,0 +1,31 @@
+diff --git a/vllm/models/inkling/nvidia/attention.py b/vllm/models/inkling/nvidia/attention.py
+--- a/vllm/models/inkling/nvidia/attention.py
++++ b/vllm/models/inkling/nvidia/attention.py
+@@ -52,6 +52,19 @@ def compute_log_scaling_tau(
+     return 1.0 + alpha * torch.log(torch.clamp(effective_n / float(n_floor), min=1.0))
+ 
+ 
++
++def require_trained_kv_format(kv_cache_dtype: str, kv_cache_torch_dtype: torch.dtype) -> None:
++    """The KV cache holds the keys and values attention wrote, in the dtype it wrote them: bfloat16 (D58). A
++    quantized cache (fp8, NVFP4, TurboQuant: vLLM 0.34.0 offers them to its own attention backends) would have a later
++    token read other keys and values than the ones the trained computation made, and these kernels would read its
++    bytes as bfloat16. So any other cache type stops the server at load, by name."""
++    if kv_cache_dtype not in ("auto", "bfloat16") or kv_cache_torch_dtype != torch.bfloat16:
++        raise ValueError(
++            f"Inkling's KV cache is bfloat16, the dtype its attention computes keys and values in; "
++            f"kv_cache_dtype={kv_cache_dtype!r} is not served. Remove --kv-cache-dtype."
++        )
++
++
+ class RelLogitsProj(nn.Module):
+     """Project the per-head relative branch `r` to per-distance logits."""
+ 
+@@ -166,6 +179,7 @@ class InklingAttention(nn.Module, AttentionLayerBase):
+         self.kv_cache_torch_dtype = kv_cache_dtype_str_to_dtype(
+             self.kv_cache_dtype, vllm_config.model_config
+         )
++        require_trained_kv_format(self.kv_cache_dtype, self.kv_cache_torch_dtype)
+         self.register_buffer("k_scale", torch.ones((), dtype=torch.float32))
+         self.register_buffer("v_scale", torch.ones((), dtype=torch.float32))
+ 

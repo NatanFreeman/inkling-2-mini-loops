@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# The operator's command for Inkling-2-Mini's server (the reference's ./muse, for this model): run it from serve/.
+#
+#   ./inkling verify            the model's files against model/MODEL.sha256 (every byte; ~1 minute for 19.5 GB)
+#   ./inkling build             the server image, offline, from this folder, on the official vLLM nightly image of main at 94e09ea83
+#   ./inkling start             the server, hardened, by the plan its GPU calls for (vllm serve takes no argument)
+#   ./inkling stop | status     stop it; say what runs and the plan it took
+#   ./inkling check             the live checks: the API, kv_scope, refused fields, the statistics, keep-alives,
+#                               context counts, an agent's turn resumed from the cache on all three APIs
+#
+# Settings, each read from the environment:
+#   INKLING_MODEL_DIR   the model's folder (default ~/inkling/models/Inkling-2-Mini)
+#   INKLING_TLS_DIR     the folder of tls.crt and tls.key (default /etc/inkling/tls)
+#   INKLING_BIND        the host address to publish on (default 127.0.0.1); INKLING_PUBLISH the port (8100)
+#   INKLING_GPU         the GPU index the container is given (default 0; on the B200, 3)
+#   INKLING_MEMORY_GIB / INKLING_SHM_GIB   the container's memory and /dev/shm (default: the plan's, 32 and 2;
+#                       the B200 plan needs 288 and 258)
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+NAME=inkling
+MODEL_DIR=${INKLING_MODEL_DIR:-$HOME/inkling/models/Inkling-2-Mini}
+TLS_DIR=${INKLING_TLS_DIR:-/etc/inkling/tls}
+BIND=${INKLING_BIND:-127.0.0.1}
+PUBLISH=${INKLING_PUBLISH:-8100}
+GPU=${INKLING_GPU:-0}
+MEM=${INKLING_MEMORY_GIB:-32}
+SHM=${INKLING_SHM_GIB:-2}
+BASE=vllm/vllm-openai:nightly-94e09ea83c2bc6fcdf169fe80694dfb9b97f14c1@sha256:3f80650e404965216b36042caca709598d4163342366d86c4247a06541eca81d
+
+say() { echo "inkling: $*" >&2; }
+die() { say "STOPPED: $*"; exit 2; }
+
+tag() {
+  (cd "$HERE" && cat image/Dockerfile patches/* model/* $(find third_party/tml_renderers -type f | sort)) \
+    | sha256sum | cut -c1-16
+}
+
+verify() {
+  [ -d "$MODEL_DIR" ] || die "no model folder at $MODEL_DIR (INKLING_MODEL_DIR)"
+  (cd "$MODEL_DIR" && sha256sum --quiet --strict -c "$HERE/model/MODEL.sha256") \
+    || die "the model's files are not thinkingmachines/Inkling-2-Mini at c9d0283 (model/MODEL.sha256)"
+  say "the model's $(wc -l < "$HERE/model/MODEL.sha256") files are the pinned ones"
+}
+
+build() {
+  docker image inspect "$BASE" >/dev/null 2>&1 || die "the base image $BASE is not here: docker pull it (or load it)"
+  local t; t=$(tag)
+  if docker image inspect "inkling-2-mini-vllm:$t" >/dev/null 2>&1; then say "image inkling-2-mini-vllm:$t is built"; return; fi
+  say "building inkling-2-mini-vllm:$t offline"
+  (cd "$HERE" && docker build --network none -f image/Dockerfile --build-arg INKLING_BUILD="$t" \
+     -t "inkling-2-mini-vllm:$t" .) >&2
+  say "built inkling-2-mini-vllm:$t"
+}
+
+start() {
+  local t; t=$(tag)
+  docker image inspect "inkling-2-mini-vllm:$t" >/dev/null 2>&1 || die "build it first: ./inkling build"
+  [ -f "$TLS_DIR/tls.crt" ] && [ -f "$TLS_DIR/tls.key" ] || die "no tls.crt and tls.key in $TLS_DIR (INKLING_TLS_DIR)"
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  docker run -d --name "$NAME" --restart unless-stopped --gpus "device=$GPU" -e NVIDIA_VISIBLE_DEVICES="$GPU" \
+    --memory "${MEM}g" --memory-swap "${MEM}g" --shm-size "${SHM}g" --ulimit core=0:0 --log-driver local \
+    --log-opt max-size=100m --log-opt max-file=5 --read-only --tmpfs /tmp:rw,exec,size=4g \
+    --tmpfs /cache:rw,exec,size=4g --cap-drop ALL --security-opt no-new-privileges \
+    -v "$TLS_DIR:/run/inkling-tls:ro" -v "$MODEL_DIR:/model:ro" -p "$BIND:$PUBLISH:6873" \
+    "inkling-2-mini-vllm:$t" >/dev/null
+  say "started inkling-2-mini-vllm:$t; waiting for it to serve"
+  for _ in $(seq 1 90); do
+    if curl -sf --max-time 5 --cacert "$TLS_DIR/tls.crt" "https://$BIND:$PUBLISH/health" >/dev/null 2>&1 \
+       || curl -skf --max-time 5 "https://$BIND:$PUBLISH/health" >/dev/null 2>&1; then
+      docker logs "$NAME" 2>&1 | grep "^inkling-2-mini: plan" | tail -1 >&2; say "serving on https://$BIND:$PUBLISH"; return; fi
+    docker ps -q --filter "name=^$NAME$" | grep -q . || { docker logs "$NAME" 2>&1 | grep "STOPPED" | tail -1 >&2; die "it stopped"; }
+    sleep 10
+  done
+  die "not serving after 15 minutes: docker logs $NAME"
+}
+
+status() {
+  docker ps -a --filter "name=^$NAME$" --format '{{.Names}} {{.Image}} {{.Status}}'
+  docker logs "$NAME" 2>&1 | grep "^inkling-2-mini: plan" | tail -1 || true
+}
+
+check() {
+  local base="https://$BIND:$PUBLISH" ca="$TLS_DIR/tls.crt" fails=0
+  for probe in api_probe kv_scope_probe fields_probe lb_stats_probe keepalive_probe context_probe turns_probe answers_probe bounds_probe leak_probe grammar_probe media_salt_probe messages_content_probe limits_probe picture_probe stops_probe resume_probe cut_call_probe; do
+    if python3 "$HERE/../tests/probe/$probe.py" "$base" "$ca" > /tmp/inkling-check.$$ 2>&1; then
+      say "ok   $probe: $(tail -1 /tmp/inkling-check.$$)"
+    else
+      say "FAIL $probe: $(tail -1 /tmp/inkling-check.$$)"; fails=$((fails + 1)); fi
+  done
+  rm -f /tmp/inkling-check.$$
+  [ "$fails" -eq 0 ] && say "all checks passed" || die "$fails checks failed"
+}
+
+case "${1:-}" in
+  verify) verify ;;
+  build) build ;;
+  start) start ;;
+  stop) docker stop "$NAME" >/dev/null && say "stopped" ;;
+  status) status ;;
+  check) check ;;
+  tag) tag ;;
+  *) sed -n '2,20p' "$0"; exit 1 ;;
+esac

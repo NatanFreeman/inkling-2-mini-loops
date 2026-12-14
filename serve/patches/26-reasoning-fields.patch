@@ -1,0 +1,161 @@
+diff --git a/vllm/entrypoints/anthropic/protocol.py b/vllm/entrypoints/anthropic/protocol.py
+--- a/vllm/entrypoints/anthropic/protocol.py
++++ b/vllm/entrypoints/anthropic/protocol.py
+@@ -54,6 +54,15 @@ def translate_error_type(status_code: int) -> str:
+     return "invalid_request_error"
+ 
+ 
++class AnthropicOutputTokensDetails(BaseModel):
++    """Of the output, the reasoning: vLLM's own count, as Chat Completions'
++    ``completion_tokens_details`` and Responses' ``output_tokens_details`` give
++    it (D42, the reference's patch 28). Anthropic's usage has no such field; a
++    client reads past it."""
++
++    reasoning_tokens: int
++
++
+ class AnthropicUsage(BaseModel):
+     """Token usage information."""
+ 
+@@ -61,6 +70,7 @@ class AnthropicUsage(BaseModel):
+     output_tokens: int
+     cache_creation_input_tokens: int | None = None
+     cache_read_input_tokens: int | None = None
++    output_tokens_details: AnthropicOutputTokensDetails | None = None
+ 
+ 
+ class AnthropicContentBlock(BaseModel):
+diff --git a/vllm/entrypoints/anthropic/serving.py b/vllm/entrypoints/anthropic/serving.py
+--- a/vllm/entrypoints/anthropic/serving.py
++++ b/vllm/entrypoints/anthropic/serving.py
+@@ -30,6 +30,7 @@ from vllm.entrypoints.anthropic.protocol import (
+     AnthropicMessagesRequest,
+     AnthropicMessagesResponse,
+     AnthropicOutputConfig,
++    AnthropicOutputTokensDetails,
+     AnthropicStreamEvent,
+     AnthropicThinkingConfig,
+     AnthropicTool,
+@@ -117,6 +118,11 @@ def _build_anthropic_usage(
+ 
+     `completion_tokens` follows `UsageInfo` and may be `None` on
+     intermediate stream chunks; we coerce to `0` for the wire format.
++
++    The reasoning in the output, where the reasoning parser counted it
++    (``UsageInfo.completion_tokens_details``), is ``output_tokens_details``,
++    as Responses names it: what a load balancer counts of each request,
++    whatever its route.
+     """
+     kwargs = {}
+     if usage is None:
+@@ -135,6 +141,11 @@ def _build_anthropic_usage(
+                 input_tokens -= cache_creation
+                 kwargs["cache_creation_input_tokens"] = cache_creation
+ 
++        if (output_details := usage.completion_tokens_details) is not None:
++            kwargs["output_tokens_details"] = AnthropicOutputTokensDetails(
++                reasoning_tokens=output_details.reasoning_tokens
++            )
++
+         kwargs["input_tokens"] = max(0, input_tokens)
+     return AnthropicUsage(**kwargs)
+ 
+diff --git a/vllm/entrypoints/openai/chat_completion/protocol.py b/vllm/entrypoints/openai/chat_completion/protocol.py
+--- a/vllm/entrypoints/openai/chat_completion/protocol.py
++++ b/vllm/entrypoints/openai/chat_completion/protocol.py
+@@ -12,6 +12,7 @@ from openai.types.chat.chat_completion_audio import (
+ )
+ from openai.types.chat.chat_completion_message import Annotation as OpenAIAnnotation
+ from pydantic import (
++    BaseModel,
+     Field,
+     PrivateAttr,
+     SerializeAsAny,
+@@ -260,6 +261,20 @@ class ChatCompletionNamedToolChoiceParam(OpenAIBaseModel):
+     type: Literal["function"] = "function"
+ 
+ 
++class ReasoningObject(BaseModel):
++    """OpenRouter's ``reasoning`` request object, as agents send it (D42, the
++    reference's patch 10).
++
++    Agents turn reasoning down for their auxiliary calls (titles, summaries) with
++    ``{"enabled": false}``. ``max_tokens`` is accepted and not enforced.
++    """
++
++    enabled: bool | None = None
++    effort: Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"] | None = None
++    exclude: bool | None = None
++    max_tokens: int | None = None
++
++
+ class ChatCompletionRequest(OpenAIBaseModel):
+     # Ordered by official OpenAI API documentation
+     # https://platform.openai.com/docs/api-reference/chat/create
+@@ -305,6 +320,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
+     )
+     thinking_token_budget: ThinkingTokenBudget = None
+     include_reasoning: bool = True
++    reasoning: ReasoningObject | None = None
+     parallel_tool_calls: bool | None = True
+ 
+     # NOTE this will be ignored by vLLM
+@@ -642,10 +658,44 @@ class ChatCompletionRequest(OpenAIBaseModel):
+             if tool_calls is not None and not isinstance(tool_calls, list):
+                 msg["tool_calls"] = _coerce_tool_calls_to_list(tool_calls)
+             reasoning_content = msg.pop("reasoning_content", None)
+-            if reasoning_content is not None and msg.get("reasoning") is None:
++            reasoning = msg.get("reasoning")
++            if (
++                reasoning_content is not None
++                and reasoning is not None
++                and reasoning_content != reasoning
++            ):
++                # Both given and differing: which one the model was shown would
++                # be a guess (D42, the reference's patch 11).
++                raise VLLMValidationError(
++                    "an assistant message gives both reasoning and reasoning_content, "
++                    "and they differ: send one of them",
++                    parameter="messages",
++                )
++            if reasoning_content is not None and reasoning is None:
+                 msg["reasoning"] = reasoning_content
+         return data
+ 
++    @model_validator(mode="after")
++    def _apply_reasoning_object(self) -> "ChatCompletionRequest":
++        """OpenRouter's reasoning object onto reasoning_effort and include_reasoning.
++
++        An explicit reasoning_effort wins. ``{"enabled": false}`` asks for no
++        reasoning: a model that always reasons does its least ("none"), so a
++        client that caps max_tokens for a short answer gets one.
++        ``{"exclude": true}`` leaves the reasoning out of the response.
++        """
++        r = self.reasoning
++        if r is None:
++            return self
++        if self.reasoning_effort is None:
++            if r.effort is not None:
++                self.reasoning_effort = r.effort
++            elif r.enabled is False:
++                self.reasoning_effort = "none"
++        if r.exclude:
++            self.include_reasoning = False
++        return self
++
+     @model_validator(mode="after")
+     def _materialize_tool_calls_after(self) -> "ChatCompletionRequest":
+         """Convert Pydantic ValidatorIterator wrappers back to lists.
+@@ -676,8 +726,10 @@ class ChatCompletionRequest(OpenAIBaseModel):
+         `True` constrains from the first generated token; `None` lets the
+         engine check the prompt with its own reasoning parser.
+         """
+-        if not self.include_reasoning:
+-            return True
++        # Inkling always reasons (its lowest effort does not end it): a request
++        # that leaves the reasoning out of its answer (include_reasoning false,
++        # reasoning.exclude) only hides it, and a grammar still begins where the
++        # model's reasoning ends, never at its first token (D42).
+         if self._grammar_from_parser:
+             # The Mistral grammar already includes an optional `think?`
+             # rule that handles both reasoning and non-reasoning outputs.

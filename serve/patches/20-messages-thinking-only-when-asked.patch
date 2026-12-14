@@ -1,0 +1,100 @@
+diff --git a/vllm/entrypoints/anthropic/serving.py b/vllm/entrypoints/anthropic/serving.py
+--- a/vllm/entrypoints/anthropic/serving.py
++++ b/vllm/entrypoints/anthropic/serving.py
+@@ -301,6 +301,9 @@ class AnthropicServingMessages(OpenAIServingChat):
+             max_tokenize_tokens,
+             self.model_config.max_model_len,
+         )
++        # The converted chat requests (by id, while they are being answered) whose
++        # answer carries no thinking block (shows_thinking).
++        self._hidden_thinking: set[int] = set()
+ 
+     @classmethod
+     def _should_merge_inline_system(cls, online_renderer: OnlineRenderer) -> bool:
+@@ -765,6 +768,13 @@ class AnthropicServingMessages(OpenAIServingChat):
+         """
+         thinking: AnthropicThinkingConfig | None = anthropic_request.thinking
+         if thinking is None:
++            # A Messages request that does not ask for thinking is answered as one
++            # with thinking disabled (D33, ref D10): Inkling still reasons (its
++            # lowest effort does not end reasoning), at the disabled effort unless
++            # output_config.effort names one, and no thinking block is returned.
++            output_config = anthropic_request.output_config
++            if output_config is None or output_config.effort is None:
++                req.reasoning_effort = disabled_thinking_effort
+             return
+ 
+         if thinking.type in ("disabled", "between_tools"):
+@@ -938,26 +948,43 @@ class AnthropicServingMessages(OpenAIServingChat):
+         )
+         if logger.isEnabledFor(logging.DEBUG):
+             logger.debug("Convert to OpenAI request %s", chat_req.model_dump_json())
+-        generator = await self.create_chat_completion(chat_req, raw_request)
++        hide = not self.shows_thinking(request)
++        if hide:
++            self._hidden_thinking.add(id(chat_req))
++        try:
++            generator = await self.create_chat_completion(chat_req, raw_request)
++        finally:
++            self._hidden_thinking.discard(id(chat_req))
+ 
+         if isinstance(generator, ErrorResponse):
+             return generator
+ 
+         elif isinstance(generator, ChatCompletionResponse):
+-            return self.messages_full_converter(generator)
++            return self.messages_full_converter(generator, hide_thinking=hide)
+ 
+         return generator
+ 
++    @staticmethod
++    def shows_thinking(request: AnthropicMessagesRequest) -> bool:
++        """Whether the answer carries thinking blocks: only when the request asks for
++        thinking (enabled or adaptive). Otherwise the client expects the answer alone
++        (D33, ref D10); the reasoning is still generated and counted in usage."""
++        thinking = request.thinking
++        return thinking is not None and thinking.type in ("enabled", "adaptive")
++
+     def chat_completion_stream_generator(
+         self, *args: Any, **kwargs: Any
+     ) -> AsyncGenerator[str, None]:
++        request = args[0] if args else kwargs.get("request")
+         return self.message_stream_converter(
+-            self.chat_completion_stream_generator_raw(*args, **kwargs)
++            self.chat_completion_stream_generator_raw(*args, **kwargs),
++            hide_thinking=id(request) in self._hidden_thinking,
+         )
+ 
+     def messages_full_converter(
+         self,
+         generator: ChatCompletionResponse,
++        hide_thinking: bool = False,
+     ) -> AnthropicMessagesResponse:
+         result = AnthropicMessagesResponse(
+             id=generator.id,
+@@ -977,7 +1004,7 @@ class AnthropicServingMessages(OpenAIServingChat):
+         )
+ 
+         content: list[AnthropicContentBlock] = []
+-        if choice.message.reasoning:
++        if choice.message.reasoning and not hide_thinking:
+             content.append(
+                 AnthropicContentBlock(
+                     type="thinking",
+@@ -1015,6 +1042,7 @@ class AnthropicServingMessages(OpenAIServingChat):
+     async def message_stream_converter(
+         self,
+         generator: AsyncGenerator[ChatCompletionStreamResponse | ErrorResponse, None],
++        hide_thinking: bool = False,
+     ) -> AsyncGenerator[str, None]:
+         try:
+ 
+@@ -1186,7 +1214,7 @@ class AnthropicServingMessages(OpenAIServingChat):
+ 
+                 # thinking / text content
+                 reasoning_delta = origin_chunk.choices[0].delta.reasoning
+-                if reasoning_delta is not None:
++                if reasoning_delta is not None and not hide_thinking:
+                     if reasoning_delta == "":
+                         pass
+                     else:

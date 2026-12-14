@@ -1,0 +1,28 @@
+--- a/dist/core/compaction/utils.js	2026-11-29 09:46:01.988028374 +0200
++++ b/dist/core/compaction/utils.js	2026-11-29 09:46:02.006325106 +0200
+@@ -100,6 +100,11 @@
+                 parts.push(`[User]: ${content}`);
+         }
+         else if (msg.role === "assistant") {
++            // Inkling: a failed reply (an error, an abort, a cut the session retried) is no part of what happened:
++            // the model never saw it again and none of its tool calls ran. Summarizing it would tell the next
++            // context that it did.
++            if (msg.stopReason === "error" || msg.stopReason === "aborted")
++                continue;
+             const thinkingParts = [];
+             const toolCalls = [];
+             for (const block of msg.content) {
+--- a/node_modules/@earendil-works/pi-agent-core/dist/harness/compaction/utils.js	2026-11-29 09:43:29.250717278 +0200
++++ b/node_modules/@earendil-works/pi-agent-core/dist/harness/compaction/utils.js	2026-11-29 09:43:43.257695294 +0200
+@@ -84,6 +84,11 @@
+                 parts.push(`[User]: ${content}`);
+         }
+         else if (msg.role === "assistant") {
++            // Inkling: a failed reply (an error, an abort, a cut the session retried) is no part of what happened:
++            // the model never saw it again and none of its tool calls ran. Summarizing it would tell the next
++            // context that it did.
++            if (msg.stopReason === "error" || msg.stopReason === "aborted")
++                continue;
+             const thinkingParts = [];
+             const toolCalls = [];
+             for (const block of msg.content) {

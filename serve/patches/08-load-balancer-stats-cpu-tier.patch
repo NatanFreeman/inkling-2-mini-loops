@@ -1,0 +1,145 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+@@ -1577,6 +1577,17 @@ class OffloadingConnectorScheduler:
+                     )
+                     req_status.load_failed = True
+                 self.manager.complete_load(job_status.keys, req_status.req_context)
++                if not job_status.failed:
++                    # What the tier loaded back, for the load-balancer statistics (D20): each load, its chunks,
++                    # and the tokens of its full-attention chunks (a line's context; the windows' chunks are not).
++                    from vllm.v1.kv_offload.base import get_offload_group_idx
++
++                    full = {g.group_idx: g.tokens_per_chunk for g in self.config.kv_group_configs
++                            if g.sliding_window_size_in_chunks is None}
++                    self._lb_loads_completed = getattr(self, "_lb_loads_completed", 0) + 1
++                    self._lb_chunks_loaded = getattr(self, "_lb_chunks_loaded", 0) + len(job_status.keys)
++                    self._lb_tokens_loaded = getattr(self, "_lb_tokens_loaded", 0) + sum(
++                        full.get(get_offload_group_idx(k), 0) for k in job_status.keys)
+                 if self._chunks_being_loaded:
+                     self._chunks_being_loaded.difference_update(job_status.keys)
+             if self._block_id_to_pending_jobs:
+diff --git a/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py b/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
+--- a/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
++++ b/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
+@@ -172,6 +172,8 @@ def project(part: dict[str, Any], readings: dict[str, Any], version: int, server
+     doc["telemetry"] = {"age_seconds": max(0.0, time.time() - telemetry["sample"]["taken_at"]), **telemetry}
+     if version < 7:
+         del doc["tokens"]["long_prefill_token_threshold"]
++        for key in ("loads_completed_total", "chunks_loaded_total", "tokens_loaded_total"):
++            doc["kv_cache"]["cpu"].pop(key, None)
+     if version >= 8:
+         for entry in doc["scopes"]["directory"].values():
+             entry["cpu_resumable_tokens"] = 0
+diff --git a/vllm/v1/core/sched/load_balancer_stats.py b/vllm/v1/core/sched/load_balancer_stats.py
+--- a/vllm/v1/core/sched/load_balancer_stats.py
++++ b/vllm/v1/core/sched/load_balancer_stats.py
+@@ -128,12 +128,16 @@ def build(scheduler: Scheduler) -> dict[str, Any]:
+         growth += max(0, geometry.blocks_of(final) - geometry.blocks_of(t["prompt"] + t["output"]))
+     after = max(0, allocatable - growth)
+     empty_above = max(0, blocks["empty"] - watermark)
++    tier = _tier(scheduler)
++    cpu_tokens = tier["capacity_tokens"] if tier["enabled"] else 0
++    cpu_empty_tokens = tier["empty_chunks"] * tier["chunk_size_tokens"] if tier["enabled"] else 0
+     by_length = []
+     for length in sorted({L for L in LENGTHS if L < max_model_len} | {max_model_len}):
+         size = geometry.blocks_of(length)
+         by_length.append({
+             "tokens": length, "blocks": size, "gpu_total": usable // size, "gpu_empty": empty_above // size,
+-            "gpu_free": allocatable // size, "gpu_free_after_growth": after // size, "cpu_total": 0, "cpu_empty": 0,
++            "gpu_free": allocatable // size, "gpu_free_after_growth": after // size,
++            "cpu_total": cpu_tokens // length, "cpu_empty": cpu_empty_tokens // length,
+         })
+ 
+     # The lines of work in flight, most recently arrived first.
+@@ -244,7 +248,7 @@ def build(scheduler: Scheduler) -> dict[str, Any]:
+                 "max_new_seq_tokens_without_waiting": _max_tokens_in(geometry, allocatable, max_model_len),
+                 "evicted_blocks_total": int(getattr(pool, "evicted_blocks_total", 0)),
+             },
+-            "cpu": {"enabled": False},
++            "cpu": tier,
+         },
+         "scopes": {
+             "counts": counts,
+@@ -255,7 +259,12 @@ def build(scheduler: Scheduler) -> dict[str, Any]:
+                 "unique_retained_tokens": 0, "shared_retained_tokens": 0, "min_scope_tokens": 0,
+                 "max_scope_tokens": 0, "avg_scope_tokens": 0.0, "demoted_blocks_total": 0,
+             },
+-            "cpu": None,
++            "cpu": None if not tier["enabled"] else {
++                "retained_scopes": 0, "retained_chunks": 0, "physical_retained_chunks": 0,
++                "unique_retained_chunks": 0, "shared_retained_chunks": 0, "retained_tokens_total": 0,
++                "min_scope_tokens": 0, "max_scope_tokens": 0, "avg_scope_tokens": 0.0, "cpu_only_scopes": 0,
++                "cpu_only_tokens_total": 0, "demoted_chunks_total": 0,
++            },
+             "directory_limit": DIRECTORY_LIMIT,
+             "directory_truncated": sum(unlisted.values()) > 0,
+             "directory": directory,
+@@ -265,7 +274,7 @@ def build(scheduler: Scheduler) -> dict[str, Any]:
+         "capacity": {
+             "gpu_full_context_seqs_total": usable // per_seq,
+             "gpu_full_context_seqs_allocatable": allocatable // per_seq,
+-            "cpu_full_context_seqs_total": 0,
++            "cpu_full_context_seqs_total": cpu_tokens // max_model_len,
+             "running_growth_blocks": growth,
+             "by_length": by_length,
+         },
+@@ -273,6 +282,46 @@ def build(scheduler: Scheduler) -> dict[str, Any]:
+     }
+ 
+ 
++def _tier(scheduler: Scheduler) -> dict[str, Any]:
++    """The CPU tier as vLLM's native offloading manager holds it (D21). A chunk is one KV group's block: 64 tokens
++    of the full-attention group or of a 1,024-token window's, 16 tokens of a conv state's. `capacity_tokens` is the
++    reader's arithmetic (chunks x the full-attention group's tokens a chunk): a line of L tokens takes ceil(L/64)
++    full-attention chunks and, at each boundary it is stored at, 80 of its windows' and 6 of its conv states'."""
++    cs = getattr(getattr(scheduler, "connector", None), "connector_scheduler", None)
++    manager = getattr(cs, "manager", None)
++    if manager is None:
++        return {"enabled": False}
++    configs = cs.config.kv_group_configs
++    (chunk_tokens,) = {g.tokens_per_chunk for g in configs if g.sliding_window_size_in_chunks is None}
++    total = int(manager._num_chunks)
++    empty = int(manager._get_num_free_chunks())
++    cached = total - empty
++    evictable = int(manager._num_evictable_cache_chunks)
++    pending = int(manager._num_write_pending_chunks)
++    configured = float(scheduler.vllm_config.cache_config.kv_offloading_size or 0)
++    jobs = list(cs._jobs.values())
++    return {
++        "enabled": True,
++        "configured_gib": configured,
++        "capacity_bytes": int(configured * (1 << 30)),
++        "chunk_size_tokens": int(chunk_tokens),
++        "total_chunks": total,
++        "empty_chunks": empty,
++        "cached_chunks": cached,
++        "evictable_cached_chunks": evictable,
++        "write_pending_chunks": pending,
++        "read_protected_chunks": max(0, cached - evictable - pending),
++        "retained_chunks": 0,
++        "evicted_chunks_total": int(getattr(manager, "evicted_chunks_total", 0)),
++        "capacity_tokens": total * int(chunk_tokens),
++        "loads_in_flight": sum(1 for j in jobs if not j.is_store),
++        "stores_in_flight": sum(1 for j in jobs if j.is_store),
++        "loads_completed_total": int(getattr(cs, "_lb_loads_completed", 0)),
++        "chunks_loaded_total": int(getattr(cs, "_lb_chunks_loaded", 0)),
++        "tokens_loaded_total": int(getattr(cs, "_lb_tokens_loaded", 0)),
++    }
++
++
+ def _digest(text: str) -> str:
+     import hashlib
+ 
+diff --git a/vllm/v1/kv_offload/cpu/manager.py b/vllm/v1/kv_offload/cpu/manager.py
+--- a/vllm/v1/kv_offload/cpu/manager.py
++++ b/vllm/v1/kv_offload/cpu/manager.py
+@@ -424,6 +424,8 @@ class CPUOffloadingManager(OffloadingManager):
+ 
+             # cache-policy removes only idle chunks.
+             self._num_evictable_cache_chunks -= len(evicted)
++            # Counted for the load-balancer statistics (D20).
++            self.evicted_chunks_total = getattr(self, "evicted_chunks_total", 0) + len(evicted)
+             assert self._num_evictable_cache_chunks >= 0
+ 
+             now = monotonic()

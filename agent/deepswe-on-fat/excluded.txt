@@ -1,0 +1,9 @@
+# DeepSWE tasks not run on the fat image (D63): DeepSWE's own reference solution does not pass where it must, measured
+# 2026-11-29 with Harbor's oracle agent in the same no-network sandbox. One task a line: its name, then why.
+eicrud-keyset-pagination-cursor	fails on DeepSWE's own image too: 20 of 216 tests (401 and 500 answers from its server)
+langchain-request-coalescing	fails on DeepSWE's own image too: a snapshot written by other package versions (FakeListChatModel's output_version)
+narwhals-rolling-window-suite	fails on DeepSWE's own image too: its from_numpy tests
+pest-character-class-coalescing	fails on DeepSWE's own image too: its tests download crates (static.crates.io), and a task has no network
+prometheus-transactional-reload-status	fails on DeepSWE's own image too: its tests download Go modules ([setup failed]), and a task has no network
+skrub-duration-encoding	fails on DeepSWE's own image too: its conftest does not import (joblib.externals.cloudpickle)
+python-statemachine-state-data-scoping	passes on DeepSWE's image, which has no graphviz, so two diagram tests do not run; the fat image has graphviz 2.43 (one of its tools), so they run and fail with the reference solution

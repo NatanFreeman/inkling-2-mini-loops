@@ -1,0 +1,1288 @@
+diff --git a/vllm/entrypoints/generate/base/protocol.py b/vllm/entrypoints/generate/base/protocol.py
+--- a/vllm/entrypoints/generate/base/protocol.py
++++ b/vllm/entrypoints/generate/base/protocol.py
+@@ -276,10 +276,14 @@ def validate_structural_tag_payload(payload: Any, *, parameter: str) -> None:
+         # Raised here so the error is not reported as a malformed tag below
+         check_json_nesting(payload, structural_tag=True)
+     try:
++        # Not read by xgrammar here: a validator is no place to wait for a helper
++        # process; the request's grammar is read when the engine is asked for it
++        # (AsyncLLM.add_request), and refused there if invalid (D41).
+         validate_xgrammar_grammar(
+             SamplingParams(
+                 structured_outputs=StructuredOutputsParams(structural_tag=payload)
+-            )
++            ),
++            read=False,
+         )
+     except (TypeError, ValueError, VLLMValidationError) as exc:
+         raise VLLMValidationError(
+diff --git a/vllm/parser/abstract_parser.py b/vllm/parser/abstract_parser.py
+--- a/vllm/parser/abstract_parser.py
++++ b/vllm/parser/abstract_parser.py
+@@ -336,8 +336,11 @@ def _xgrammar_supports(structured_outputs: StructuredOutputsParams) -> bool:
+ 
+     try:
+         # validate_xgrammar_grammar rewrites `choice` into `grammar` in place.
++        # What is settled without xgrammar alone (D41): the constraint's own
++        # reading is the request's, by a helper process, when the engine is asked.
+         validate_xgrammar_grammar(
+-            SamplingParams(structured_outputs=replace(structured_outputs))
++            SamplingParams(structured_outputs=replace(structured_outputs)),
++            read=False,
+         )
+     except (TypeError, ValueError, VLLMValidationError):
+         return False
+diff --git a/vllm/sampling_params.py b/vllm/sampling_params.py
+--- a/vllm/sampling_params.py
++++ b/vllm/sampling_params.py
+@@ -115,6 +115,11 @@ class StructuredOutputsParams:
+     _backend: str | None = field(default=None, init=False)
+     """CAUTION: Should only be set by Processor._validate_structured_output"""
+     _backend_was_auto: bool = field(default=False, init=False)
++    _inkling_read: bool = field(default=False, init=False, repr=False)
++    """Set once a helper process read this grammar (backend_xgrammar, D41): not read twice."""
++    _inkling_compiled: str | None = field(default=None, init=False, repr=False)
++    """The grammar as the API server's helper compiled it, serialized: the engine's matcher
++    takes it up and compiles nothing of a caller's grammar (D41)."""
+     """CAUTION: Should only be set by Processor._validate_structured_output"""
+ 
+     def __post_init__(self):
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -182,6 +182,9 @@ class AsyncLLM(EngineClient):
+ 
+         # Convert EngineInput --> EngineCoreRequest.
+         self.input_processor = InputProcessor(self.vllm_config, renderer)
++        # The helper processes that read and compile a request's grammar, started
++        # with the server (grammar_helpers.py, D41).
++        self.input_processor.start_grammar_helpers()
+ 
+         self.admission_stats = (
+             SharedAdmissionStats(client_addresses, client_count, client_index)
+@@ -324,6 +327,11 @@ class AsyncLLM(EngineClient):
+         if renderer := getattr(self, "renderer", None):
+             renderer.shutdown()
+ 
++        # The grammar helpers: ended, busy and idle, and waited for (D41).
++        from vllm.v1.structured_output.grammar_helpers import HELPER_POOL
++
++        HELPER_POOL.stop()
++
+         if engine_core := getattr(self, "engine_core", None):
+             engine_core.shutdown(timeout=timeout)
+ 
+@@ -463,6 +471,12 @@ class AsyncLLM(EngineClient):
+                 "prompt logprobs"
+             )
+ 
++        # A request's grammar is read and compiled by a helper process within its
++        # deadline, awaited here: the event loop goes on with the streams and the
++        # statistics meanwhile (D41). The check made again where the parameters
++        # are verified does not read it twice.
++        await self.input_processor.validate_grammar_async(params)
++
+         if isinstance(prompt, AsyncGenerator):
+             if reasoning_ended is not None or reasoning_parser_kwargs is not None:
+                 raise NotImplementedError
+diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
+--- a/vllm/v1/engine/input_processor.py
++++ b/vllm/v1/engine/input_processor.py
+@@ -114,6 +114,42 @@ class InputProcessor:
+     def tokenizer(self) -> TokenizerLike | None:
+         return self.renderer.tokenizer
+ 
++    def _reads_grammars(self) -> bool:
++        config = self.structured_outputs_config
++        return config is not None and config.backend.startswith("xgrammar")
++
++    def start_grammar_helpers(self) -> None:
++        """Tell the helper processes that read and compile a request's grammar the
++        engine's tokenizer, and start them (grammar_helpers.py, D41)."""
++        tokenizer = self.tokenizer
++        if not self._reads_grammars() or tokenizer is None:
++            return
++        from vllm.v1.structured_output.backend_xgrammar import helper_tokenizer_info
++        from vllm.v1.structured_output.grammar_helpers import HELPER_POOL
++
++        vocab_size = self.model_config.get_vocab_size()
++        disable_any_whitespace = self.structured_outputs_config.disable_any_whitespace
++        HELPER_POOL.configure(
++            lambda: helper_tokenizer_info(tokenizer, vocab_size, disable_any_whitespace)
++        )
++        HELPER_POOL.start()
++
++    async def validate_grammar_async(
++        self, params: SamplingParams | PoolingParams
++    ) -> None:
++        """The grammar of a request's structured outputs, read and compiled by a
++        helper process, awaited (D41): `params.verify` then finds it read."""
++        if (
++            isinstance(params, SamplingParams)
++            and params.structured_outputs is not None
++            and self._reads_grammars()
++        ):
++            from vllm.v1.structured_output.backend_xgrammar import (
++                validate_xgrammar_grammar_async,
++            )
++
++            await validate_xgrammar_grammar_async(params)
++
+     def get_tokenizer(self) -> TokenizerLike:
+         return self.renderer.get_tokenizer()
+ 
+diff --git a/vllm/v1/structured_output/__init__.py b/vllm/v1/structured_output/__init__.py
+--- a/vllm/v1/structured_output/__init__.py
++++ b/vllm/v1/structured_output/__init__.py
+@@ -200,6 +200,22 @@ class StructuredOutputManager:
+                 if request.sampling_params is not None
+                 else None
+             )
++            # The grammar as the API server's helper compiled it (D41), where one
++            # did: only the xgrammar backend takes it.
++            compiled = getattr(
++                request.sampling_params.structured_outputs
++                if request.sampling_params is not None
++                else None,
++                "_inkling_compiled",
++                None,
++            )
++            if compiled is not None:
++                return backend.compile_grammar(
++                    request_type,
++                    grammar_spec,
++                    stop_token_ids=stop_token_ids,
++                    compiled=compiled,
++                )
+             return backend.compile_grammar(
+                 request_type, grammar_spec, stop_token_ids=stop_token_ids
+             )
+diff --git a/vllm/v1/structured_output/backend_xgrammar.py b/vllm/v1/structured_output/backend_xgrammar.py
+--- a/vllm/v1/structured_output/backend_xgrammar.py
++++ b/vllm/v1/structured_output/backend_xgrammar.py
+@@ -18,6 +18,7 @@ from vllm.v1.structured_output.backend_types import (
+     StructuredOutputGrammar,
+     StructuredOutputOptions,
+ )
++from vllm.v1.structured_output.grammar_work import compile_spec, uses_full_vocabulary
+ from vllm.v1.structured_output.utils import (
+     choice_as_grammar,
+     compile_regex_with_timeout,
+@@ -100,6 +101,10 @@ class XgrammarBackend(StructuredOutputBackend):
+         # Some work on xgrammar side has been started:
+         # https://github.com/mlc-ai/xgrammar/issues/832
+ 
++        # The descriptions a compiled grammar of the API server's helper is taken up
++        # by (compile_grammar, D41): the filtered one and the full vocabulary's.
++        self.tokenizer_info = tokenizer_info
++        self.full_tokenizer_info = full_vocab_tokenizer_info or tokenizer_info
+         # Compiler for json. Must NOT accept any special tokens.
+         self.compiler = self._create_compiler(tokenizer_info)
+ 
+@@ -121,68 +126,51 @@ class XgrammarBackend(StructuredOutputBackend):
+         request_type: StructuredOutputOptions,
+         grammar_spec: str,
+         stop_token_ids: set[int] | None = None,
++        compiled: str | None = None,
+     ) -> StructuredOutputGrammar:
+-        # Note(arpera):
+-        # Our flag disable_any_whitespace does NOT map directly to
+-        # xgrammar's flag any_whitespace
+-        # To achieve desired behavior of disable_any_whitespace
+-        # we have to set not only any_whitespace
+-        # but also specify a list of separators after which
+-        # xgrammar must not insert spaces.
+-        # This is a requirement of xgrammar's API, so we must comply with it.
+-        separators = (",", ":") if self.disable_any_whitespace else None
+-        if request_type == StructuredOutputOptions.JSON:
+-            ctx = self.compiler.compile_json_schema(
+-                grammar_spec,
+-                any_whitespace=not self.disable_any_whitespace,
+-                separators=separators,
+-            )
+-        elif request_type == StructuredOutputOptions.JSON_OBJECT:
+-            ctx = self.compiler.compile_json_schema(
+-                '{"type": "object"}',
+-                any_whitespace=not self.disable_any_whitespace,
+-                separators=separators,
+-            )
+-        elif request_type == StructuredOutputOptions.GRAMMAR:
+-            if grammar_is_likely_lark(grammar_spec):
+-                ctx = self.full_vocab_compiler.compile_lark(grammar_spec)
+-            else:
+-                ctx = self.compiler.compile_grammar(grammar_spec)
+-        elif request_type == StructuredOutputOptions.REGEX:
+-            ctx = compile_regex_with_timeout(
+-                self.compiler.compile_regex,
+-                grammar_spec,
+-            )
+-        elif request_type == StructuredOutputOptions.CHOICE:
++        if request_type == StructuredOutputOptions.CHOICE:
+             # xgrammar has no choice type. Python request validation rewrites
+             # `choice` into this grammar, but other frontends send it as is.
+-            ctx = self.compiler.compile_grammar(
+-                choice_as_grammar(json.loads(grammar_spec))
+-            )
+-        elif request_type == StructuredOutputOptions.STRUCTURAL_TAG:
+-            s_tag = json.loads(grammar_spec)
+-            if "structures" in s_tag:
+-                # Falling back to deprecated method of compiling structural tag
+-                tags = [
+-                    xgr.StructuralTagItem(
+-                        begin=s["begin"],
+-                        schema=json.dumps(s["schema"]),
+-                        end=s["end"],
+-                    )
+-                    for s in s_tag["structures"]
+-                ]
+-                ctx = self.full_vocab_compiler.compile_structural_tag(
+-                    tags, s_tag["triggers"]
+-                )
+-            else:
+-                ctx = self.full_vocab_compiler.compile_structural_tag(grammar_spec)
+-        else:
++            request_type = StructuredOutputOptions.GRAMMAR
++            grammar_spec = choice_as_grammar(json.loads(grammar_spec))
++        if request_type not in (
++            StructuredOutputOptions.JSON,
++            StructuredOutputOptions.JSON_OBJECT,
++            StructuredOutputOptions.GRAMMAR,
++            StructuredOutputOptions.REGEX,
++            StructuredOutputOptions.STRUCTURAL_TAG,
++        ):
+             logger.error(
+                 "Validation should have already occurred. Please file an issue."
+             )
+             raise ValueError(
+                 f"grammar is not of valid supported types. ({request_type!s})"
+             )
++        if compiled is not None:
++            # The compilation the API server's helper made of this grammar before
++            # the request was taken (grammar_helpers.py, D41), by the same function,
++            # options and tokenizer description as below, within its budget: taken
++            # up as it is, so that the engine compiles nothing of a caller's grammar.
++            info = (
++                self.full_tokenizer_info
++                if uses_full_vocabulary(request_type.name, grammar_spec)
++                else self.tokenizer_info
++            )
++            ctx = xgr.CompiledGrammar.deserialize_json(compiled, info)
++        else:
++            # A request that did not come through the API server's reading (the
++            # offline LLM, a test): compiled here, a pattern with its deadline.
++            ctx = compile_spec(
++                xgr,
++                self.compiler,
++                self.full_vocab_compiler,
++                request_type.name,
++                grammar_spec,
++                self.disable_any_whitespace,
++                regex=lambda pattern: compile_regex_with_timeout(
++                    self.compiler.compile_regex, pattern
++                ),
++            )
+ 
+         return XgrammarGrammar(
+             matcher=xgr.GrammarMatcher(
+@@ -205,8 +193,11 @@ class XgrammarBackend(StructuredOutputBackend):
+         return xgr.GrammarCompiler(
+             tokenizer_info,
+             max_threads=8,
+-            cache_enabled=True,
+-            cache_limit_bytes=vllm.envs.VLLM_XGRAMMAR_CACHE_MB * 1024 * 1024,
++            # Each request's grammar is compiled for it alone and kept by nobody: a
++            # cache keyed by the grammar's text would answer another request with
++            # the same one sooner, telling its sender someone sent it here (D41,
++            # the reference's patch 26).
++            cache_enabled=False,
+         )
+ 
+     @staticmethod
+@@ -462,47 +453,51 @@ def has_xgrammar_unsupported_json_features(schema: dict[str, Any]) -> bool:
+     return check_object(schema)
+ 
+ 
+-def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
+-    """Validate that the request is supported by structured output.
++class _Read:
++    """One grammar of a request that xgrammar is to read: the helper's step, what it
++    is called in a refusal, and the refusal a failure of it is answered with."""
+ 
+-    Raises VLLMValidationError if the request is not supported.
+-    """
++    def __init__(self, kind: str, argument: str, what: str, refuse) -> None:
++        self.step = ["parse", kind, argument]
++        self.what = what
++        self.length = len(argument)
++        self.refuse = refuse
++
++
++def _refused_whole(what: str):
++    """A read whose failure is told with xgrammar's own words (as v0.34.0 does)."""
++    return lambda err: VLLMValidationError(f"Failed to transform {what} into a grammar: {err}")
++
++
++def _refused_fixed(fixed: str):
++    """A read whose failure is told in one fixed sentence (as v0.34.0 does)."""
++    return lambda err: VLLMValidationError(fixed)
++
++
++def _grammar_reads(sampling_params: SamplingParams) -> list[_Read]:
++    """What a request's structured outputs ask xgrammar to read, after what is settled
++    without it (a NUL in a pattern, a schema's nesting and unsupported features, a
++    choice list made a grammar): raises for those, as v0.34.0's validation does. Nothing
++    native runs here (D41)."""
+     if sampling_params.structured_outputs is None:
+-        return
++        return []
+ 
+     so_params = sampling_params.structured_outputs
+ 
+     if so_params.regex is not None:
+         # A NUL byte is never meaningful in a regex pattern and is not handled
+-        # by xgrammar's native regex converter. Reject it here, before the
+-        # pattern reaches that native code; the try/except below does not cover
+-        # this case.
++        # by xgrammar's native regex converter.
+         if "\x00" in so_params.regex:
+             raise ValueError(
+                 "structured_outputs.regex must not contain a NUL character ('\\x00')"
+             )
+-        try:
+-            compile_regex_with_timeout(
+-                xgr.Grammar.from_regex,
+-                so_params.regex,
+-            )
+-        except Exception as err:
+-            raise VLLMValidationError(
+-                f"Failed to transform regex into a grammar: {err}"
+-            ) from err
+-        return
++        return [_Read("regex", so_params.regex, "Regex compilation", _refused_whole("regex"))]
+ 
+     if so_params.choice:
+         choice_grammar = choice_as_grammar(so_params.choice)
+-        try:
+-            xgr.Grammar.from_ebnf(choice_grammar)
+-        except Exception as err:
+-            raise VLLMValidationError(
+-                f"Failed to transform choices into a grammar: {err}"
+-            ) from err
+         so_params.choice = None
+         so_params.grammar = choice_grammar
+-        return
++        return [_Read("ebnf", choice_grammar, "Reading the choice list", _refused_whole("choices"))]
+ 
+     if so_params.json is not None:
+         check_json_nesting(so_params.json)
+@@ -513,60 +508,162 @@ def validate_xgrammar_grammar(sampling_params: SamplingParams) -> None:
+                 raise VLLMValidationError("Invalid JSON grammar specification.") from e
+         else:
+             schema = so_params.json
+-
+-        try:
+-            if has_xgrammar_unsupported_json_features(schema):
+-                raise VLLMValidationError(
+-                    "The provided JSON schema contains features not supported "
+-                    "by xgrammar."
+-                )
+-            xgr.Grammar.from_json_schema(schema)
+-        except VLLMValidationError:
+-            raise
+-        except Exception as err:
++        if has_xgrammar_unsupported_json_features(schema):
+             raise VLLMValidationError(
+-                f"Failed to transform json schema into a grammar: {err}"
+-            ) from err
+-        return
++                "The provided JSON schema contains features not supported "
++                "by xgrammar."
++            )
++        text = so_params.json if isinstance(so_params.json, str) else json.dumps(schema)
++        return [_Read("json_schema", text, "Reading the JSON schema", _refused_whole("json schema"))]
+ 
+     if so_params.json_object:
+-        return
++        return []
+ 
+     if so_params.grammar:
+-        # Parse the grammar with the same syntax `compile_grammar` will use,
+-        # but don't compile it. The grammar is passed on unchanged.
+-        try:
+-            if grammar_is_likely_lark(so_params.grammar):
+-                xgr.Grammar.from_lark(so_params.grammar)
+-            else:
+-                xgr.Grammar.from_ebnf(so_params.grammar)
+-        except Exception as e:
+-            raise VLLMValidationError("Invalid grammar specification.") from e
+-        return
++        kind = "lark" if grammar_is_likely_lark(so_params.grammar) else "ebnf"
++        return [
++            _Read(kind, so_params.grammar, "Reading the grammar", _refused_fixed("Invalid grammar specification."))
++        ]
+ 
+     if so_params.structural_tag:
+         check_json_nesting(so_params.structural_tag, structural_tag=True)
+-        try:
+-            s_tag = json.loads(so_params.structural_tag)
+-
+-            # Using the deprecated method of compiling structural tag
+-            if "structures" in s_tag:
+-                tags = [
+-                    xgr.StructuralTagItem(
+-                        begin=s["begin"],
+-                        schema=json.dumps(s["schema"]),
+-                        end=s["end"],
+-                    )
+-                    for s in s_tag["structures"]
+-                ]
+-                xgr.Grammar.from_structural_tag(tags, s_tag["triggers"])
+-            else:
+-                xgr.Grammar.from_structural_tag(so_params.structural_tag)
+-        except Exception as e:
+-            raise VLLMValidationError("Invalid structural tag specification.") from e
+-        return
++        return [
++            _Read(
++                "structural_tag",
++                so_params.structural_tag,
++                "Reading the structural tag",
++                _refused_fixed("Invalid structural tag specification."),
++            )
++        ]
+ 
+     raise VLLMValidationError(
+         "XGrammar structured outputs backend "
+         "does not support this structured outputs specification"
+     )
++
++
++def _job(sampling_params: SamplingParams, reads: list[_Read]) -> list[list]:
++    """The helper's job: each read, then the compilation as the engine will make it, so
++    that a grammar that cannot be compiled within its budget, or at all, is refused
++    before the engine takes the request, and the compiled grammar goes to the engine."""
++    from vllm.v1.structured_output.request import get_structured_output_key
++
++    steps = [read.step for read in reads]
++    kind, spec = get_structured_output_key(sampling_params.structured_outputs)
++    steps.append(["compile", kind.name, spec])
++    return steps
++
++
++def _refusal(reads: list[_Read], failure: Exception, deadline: int) -> Exception:
++    """The error a request is answered with for a read that failed, was busy or ran
++    past its deadline."""
++    from vllm.v1.structured_output.grammar_helpers import (
++        Busy,
++        GrammarBusyError,
++        GrammarUnreadyError,
++        Overran,
++        Parsed,
++    )
++
++    if isinstance(failure, Parsed):
++        return reads[min(failure.at, len(reads) - 1)].refuse(ValueError(failure.error))
++    if isinstance(failure, Busy):
++        return GrammarBusyError()
++    if isinstance(failure, Overran):
++        return GrammarUnreadyError()
++    first = reads[0]
++    if first.step[1] == "regex":
++        words = (
++            f"Regex compilation timed out after {deadline}s. "
++            "The pattern may be too complex or contain constructs that "
++            "cause exponential state-space explosion (e.g. nested "
++            f"quantifiers). It is {first.length} characters long."
++        )
++    else:
++        words = (
++            f"{first.what} took longer than {deadline}s, and the request is refused: "
++            "it may be too large or too deeply nested for this server to read."
++        )
++    return VLLMValidationError(words)
++
++
++def _taken(sampling_params: SamplingParams, verdict: dict) -> None:
++    """A grammar's reading is done: marked, so that it is not read twice, and its
++    compiled grammar kept on the request, which the engine's matcher takes up."""
++    structured = sampling_params.structured_outputs
++    structured._inkling_read = True
++    structured._inkling_compiled = verdict.get("compiled")
++
++
++def _deadline() -> int:
++    timeout = vllm.envs.VLLM_REGEX_COMPILATION_TIMEOUT_S
++    return timeout if timeout > 0 else 5
++
++
++def validate_xgrammar_grammar(sampling_params: SamplingParams, *, read: bool = True) -> None:
++    """Validate that the request is supported by structured output.
++
++    Raises VLLMValidationError if the request is not supported. The grammar is read
++    and compiled by a helper process within its deadline (grammar_helpers.py, D41), and
++    this thread waits for it. Where the caller is the event loop, the reading was done
++    before (validate_xgrammar_grammar_async) and is not done twice; a caller that may
++    not wait (a request's own validators, a parser's choice) asks for `read=False`: what
++    is settled without xgrammar is checked, the reading is the request's own.
++    """
++    from vllm.v1.structured_output.grammar_helpers import (
++        HELPER_POOL,
++        Busy,
++        Parsed,
++        TooHeavy,
++        compile_deadline,
++    )
++
++    reads = _grammar_reads(sampling_params)
++    so_params = sampling_params.structured_outputs
++    if not read or not reads or getattr(so_params, "_inkling_read", False):
++        return
++    deadline = _deadline()
++    try:
++        verdict = HELPER_POOL.read(_job(sampling_params, reads), deadline, compile_deadline(deadline))
++    except (Parsed, Busy, TooHeavy) as failure:
++        raise _refusal(reads, failure, deadline) from None
++    _taken(sampling_params, verdict)
++
++
++async def validate_xgrammar_grammar_async(sampling_params: SamplingParams) -> None:
++    """validate_xgrammar_grammar, awaited: the event loop serves every stream and the
++    statistics while a helper reads and compiles."""
++    from vllm.v1.structured_output.grammar_helpers import (
++        HELPER_POOL,
++        Busy,
++        Parsed,
++        TooHeavy,
++        compile_deadline,
++    )
++
++    reads = _grammar_reads(sampling_params)
++    if not reads or getattr(sampling_params.structured_outputs, "_inkling_read", False):
++        return
++    deadline = _deadline()
++    try:
++        verdict = await HELPER_POOL.read_async(
++            _job(sampling_params, reads), deadline, compile_deadline(deadline)
++        )
++    except (Parsed, Busy, TooHeavy) as failure:
++        raise _refusal(reads, failure, deadline) from None
++    _taken(sampling_params, verdict)
++
++
++def helper_tokenizer_info(tokenizer, vocab_size: int, disable_any_whitespace: bool) -> dict | None:
++    """What a helper compiles by: the engine's two descriptions of the tokenizer, built
++    as XgrammarBackend builds them (None for a tokenizer whose description is the
++    engine's alone: the helpers then read, and the engine compiles)."""
++    if is_mistral_tokenizer(tokenizer):
++        return None
++    full = xgr.TokenizerInfo.from_huggingface(tokenizer, vocab_size=vocab_size)
++    filtered = XgrammarBackend._filter_special_tokens(tokenizer, full)
++    return {
++        "tokenizer_info": filtered.serialize_json(),
++        "full_tokenizer_info": full.serialize_json(),
++        "disable_any_whitespace": disable_any_whitespace,
++    }
+diff --git a/vllm/v1/structured_output/grammar_helpers.py b/vllm/v1/structured_output/grammar_helpers.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/v1/structured_output/grammar_helpers.py
+@@ -0,0 +1,470 @@
++# SPDX-License-Identifier: Apache-2.0
++"""A pool of helper processes that read and compile a request's grammar, each ended where it does not finish (D41; the
++reference's patch 81, as written there but for the tokenizer's two descriptions and the names).
++
++A request's grammar is untrusted: a few lines of regex or schema can take native code minutes, or all the memory of the
++container. The server answers a request within a deadline (VLLM_REGEX_COMPILATION_TIMEOUT_S, 5 seconds where it names none),
++and holds no thread to work that goes past it: the work is done in a helper process (grammar_work.py), and a job that has not
++finished at its deadline is ended with its process. The pool starts another in its place, and every other job, in this pool and
++in the engine, goes on. A request's grammar is read here before the engine takes the request, and compiled once as the engine
++will compile it, so that no grammar reaches the engine that does not finish: the engine's own compilation of it is then no
++stall for its watchdog.
++
++HELPERS jobs run at once and at most WAITING more wait their turn; a request that finds more waiting is told the server is busy
++(GrammarBusyError: HTTP 503, before the answer's headers, so that a load balancer tries another server or asks again), and so is
++one that waits WAIT_SECONDS for a helper: the wait for a turn is a budget of its own, never the compiler's. A job that has begun
++has the deadline from when it began, and one that runs out of it is told its grammar is too heavy (a request's own failure, a 400
++naming the field): that deadline is for the READ of the grammar, as the server's own native parse always had. The compilation that follows
++(and the writing out of what it made) has a budget of its own, which begins when the helper says it has (`COMPILE_FLOOR_SECONDS`, or six
++times the deadline where that is more), and a grammar that is valid and compiles in more than the read's deadline is not refused for it: a
++compilation that runs past its budget, a helper that ends under a job (its memory, a crash) and a job the pool could not give a helper are
++failures of the server's (`Overran`, a retryable 503), never a verdict on the request. Neither is a failure of the request that waits: the
++load balancer's streams and statistics never wait for a helper (the wait is awaited, never blocked on, where the caller is the event loop:
++`read_async`).
++
++Removed when xgrammar bounds the time and memory of a read and a compilation itself.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import concurrent.futures
++import json
++import os
++import queue
++import signal
++import subprocess
++import sys
++import threading
++import time
++from collections.abc import Callable
++from http import HTTPStatus
++
++from vllm.exceptions import GracefulHTTPError
++from vllm.logger import init_logger
++from vllm.v1.structured_output import grammar_work
++
++logger = init_logger(__name__)
++
++HELPERS = 2  # jobs at once: each is a process of its own, some hundreds of MB while it waits
++WAITING = 32  # jobs waiting for a helper beyond them; the next is told the server is busy
++COUNT_HELPERS = 1  # the helper that reads the grammar of a COUNT of a conversation (it reads, it never compiles): a count is not a generation, and a full line of
++COUNT_WAITING = 8  # generation grammars is no reason for a count to be told the server is busy (the count has its own helper and its own line)
++WAIT_SECONDS = 30  # a job that has waited this long for a helper is told the server is busy: the turn's own budget, not the compiler's
++LOOK_AGAIN_SECONDS = 0.25  # how often a job that waits is looked at again: it may begin in any moment, and its deadline runs from then
++START_SECONDS = 180  # a helper that has not said it is ready by then (it reads the tokenizer's description) is ended
++# A helper that holds more than this after a job (a compilation's memory is not given back to the system) is ended and made again, so that
++# what one big grammar took does not stay for as long as the server runs.
++RECYCLE_BYTES = 2 << 30
++# The compilation's budget (and the writing out of its result) is the more of this and six times the read's deadline: a grammar the window allows
++# (a JSON enum of 2,450 values: 1.4 s to compile, 4.6 s to write out) is well inside it.
++COMPILE_FLOOR_SECONDS = 30
++COMPILE_DEADLINE_FACTOR = 6
++
++
++def compile_deadline(deadline: float) -> float:
++    """The compilation's budget for a read deadline of `deadline` seconds."""
++    return max(COMPILE_FLOOR_SECONDS, COMPILE_DEADLINE_FACTOR * deadline)
++
++COMMAND = [sys.executable, "-I", "-B", grammar_work.__file__]
++
++
++class GrammarBusyError(GracefulHTTPError):
++    """The server cannot read this request's grammar now (every helper is busy and the line is full, or the turn did not come in time):
++    HTTP 503, so that the request is tried again on another server or later, and never a refusal of the request."""
++
++    def __init__(self) -> None:
++        super().__init__(
++            "The server is busy reading other requests' grammars and cannot read this one now. Please try again later or on a different server.",
++            HTTPStatus.SERVICE_UNAVAILABLE,
++        )
++
++
++class GrammarUnreadyError(GrammarBusyError):
++    """The server could not prepare this request's grammar now (its compilation ran past its budget, or the helper ended under it, or none could
++    be given): HTTP 503, a failure of the server's and never of the request, so that it is tried again on another server or later."""
++
++    def __init__(self) -> None:
++        GracefulHTTPError.__init__(
++            self,
++            "The server could not prepare this request's grammar now. Please try again later or on a different server.",
++            HTTPStatus.SERVICE_UNAVAILABLE,
++        )
++
++
++class Busy(Exception):
++    """No helper took the job within its deadline, or more were waiting than may."""
++
++
++class TooHeavy(Exception):
++    """The read of the grammar ran past its deadline (its helper was ended): the request's own failure."""
++
++
++class Overran(TooHeavy):
++    """The server's own failure on a valid request: the compilation ran past its budget (its helper was ended), or the helper ended under the job
++    (the container's memory, a crash), or none could be made for it. Retryable."""
++
++
++class Parsed(Exception):
++    """A parse failed: the step that failed and xgrammar's words, which the request's caller is answered with."""
++
++    def __init__(self, at: int, error: str) -> None:
++        super().__init__(error)
++        self.at = at
++        self.error = error
++
++
++class _Job:
++    def __init__(self, steps: list, deadline: float | None = None) -> None:
++        self.steps = steps
++        self.deadline = deadline  # the job's own time once it runs: the helper takes the compiled grammar back only within it
++        self.future: concurrent.futures.Future = concurrent.futures.Future()
++        self.submitted = time.monotonic()
++        self.started: float | None = None
++        self.compiling: float | None = None  # when the helper said its compilation began (the compile budget runs from then)
++        self.lane: _Lane | None = None
++        self.process: subprocess.Popen | None = None  # the helper process the job was written to: the only one its time may end
++
++
++class _Lane(threading.Thread):
++    """One helper process and the thread that feeds it: takes the pool's next job, writes it, reads the verdict."""
++
++    def __init__(self, pool: "GrammarHelpers", number: int, counting: bool = False) -> None:
++        super().__init__(name=f"grammar-helper-{'count-' if counting else ''}{number}", daemon=True)
++        self.pool = pool
++        self.counting = counting  # the lane of the counts: its own line of jobs, and a helper that is given no tokenizer (it reads, it never compiles)
++        self.jobs: "queue.Queue[_Job | None]" = pool.count_jobs if counting else pool.jobs
++        self.process: subprocess.Popen | None = None
++        self.stopping = False
++        self.lock = threading.Lock()  # a job's beginning, its end and the ending of its helper by its time are never interleaved
++
++    def spawn(self) -> bool:
++        if self.stopping:
++            return False
++        try:
++            info = None if self.counting else self.pool.tokenizer_info()
++        except TokenizerUnavailable:
++            return False  # tried again by the lane's next round: a helper that could not compile is never offered as ready
++        env = {k: v for k, v in os.environ.items() if k in ("PATH", "LD_LIBRARY_PATH", "HOME", "TMPDIR", "LANG", "LC_ALL")}
++        env.update(self.pool.env)
++        env["INKLING_GRAMMAR_PARENT"] = str(os.getpid())  # the helper ends at once where this is not its parent when it is made (grammar_work.safe_process)
++        try:
++            self.process = subprocess.Popen(
++                self.pool.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
++                close_fds=True, start_new_session=True,
++            )
++            if self.stopping:  # the pool was stopped while this helper was made: it is published first and judged then, so that the stop's kill or this one ends it
++                self.kill()
++                return False
++            watchdog = threading.Timer(START_SECONDS, self.kill)
++            watchdog.start()
++            try:
++                grammar_work.write_frame(self.process.stdin, {**(info or {}), "threads": self.pool.threads})
++                ready = grammar_work.read_frame(self.process.stdout)
++            finally:
++                watchdog.cancel()
++        except (OSError, ValueError):
++            ready = None
++        if not isinstance(ready, dict) or not ready.get("ready"):
++            self.kill()
++            return False
++        return True
++
++    def kill(self, process: "subprocess.Popen | None" = None) -> None:
++        """The helper ended, with everything it started (the one given, or the lane's own)."""
++        process = process if process is not None else self.process
++        if process is not None and process.poll() is None:
++            try:
++                os.killpg(process.pid, signal.SIGKILL)  # its own session: nothing it started outlives it
++            except OSError:
++                process.kill()
++
++    def end_job(self, job: _Job) -> None:
++        """The job's time is out: its helper is ended where the job still runs in it (never a helper that has finished the job and
++        taken another: the job and the process are bound, and the verdict is set under the same lock)."""
++        with self.lock:
++            if not job.future.done() and job.process is not None and job.process is self.process:
++                self.kill()
++
++    def resident(self) -> int:
++        """The bytes of memory the helper holds now (0 where it cannot be read)."""
++        try:
++            with open(f"/proc/{self.process.pid}/statm") as statm:
++                return int(statm.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
++        except (OSError, ValueError, AttributeError, IndexError):
++            return 0
++
++    def reap(self) -> None:
++        process, self.process = self.process, None
++        if process is not None:
++            self.kill(process)  # the one just taken: the lane no longer holds it
++            for stream in (process.stdin, process.stdout):
++                try:
++                    stream.close()
++                except (OSError, ValueError):
++                    pass
++            process.wait()
++
++    def run(self) -> None:
++        try:
++            while not self.stopping:
++                try:
++                    if self.step():
++                        return
++                except Exception:
++                    # A lane that fails for a reason of its own is made again, never lost: the pool's capacity is its lanes.
++                    logger.error("A helper of the grammar work failed and is made again.")
++                    self.reap()
++                    time.sleep(1)
++        finally:
++            self.reap()  # however the lane ends, its helper is ended first and its pipes closed, and it is waited for
++
++    def _fail(self, job: _Job, error: Exception) -> None:
++        """The job's future is answered, whatever state it is in (a job that has been taken by a lane is never left without an answer)."""
++        with self.lock:
++            if not job.future.done():
++                try:
++                    job.future.set_exception(error)
++                except concurrent.futures.InvalidStateError:
++                    pass
++
++    def step(self) -> bool:
++        """One round of the lane: a helper made where there is none, then the pool's next job, written and read. True where the lane is to end."""
++        if self.process is None or self.process.poll() is not None:
++            self.reap()
++            if not self.spawn():
++                time.sleep(1)  # a helper that cannot start is tried again, never in a loop that spins
++                return False
++        try:
++            # A helper that ended while it waited (the kernel's doing, or anyone's) is made again within a second, not at the next job.
++            job = self.jobs.get(timeout=1.0)
++        except queue.Empty:
++            return False
++        if job is None:
++            return self.stopping  # a sentinel left by a pool that was stopped is not for this lane
++        # The job is this lane's from here, and is answered on every path (the queue's bound is the callers', never touched by a job in a lane's hands).
++        try:
++            if self.process is None or self.process.poll() is not None:
++                self.reap()  # it ended while it waited: a helper is made for the job in hand, which does not go back to the queue
++                if self.stopping or not self.spawn():
++                    self._fail(job, Overran())
++                    return self.stopping
++            # The lane and the time are known before the job can be said to run, so that a caller whose time is out finds the helper to end.
++            with self.lock:
++                job.lane, job.started, job.process = self, time.monotonic(), self.process
++                if not job.future.set_running_or_notify_cancel():
++                    return False  # its caller gave up while it waited
++            try:
++                grammar_work.write_frame(self.process.stdin, {"steps": job.steps, "deadline": job.deadline})
++                verdict = grammar_work.read_frame(self.process.stdout)
++                while isinstance(verdict, dict) and "phase" in verdict:  # the helper's word that its compilation began: the compile budget runs from it
++                    with self.lock:
++                        job.compiling = time.monotonic()
++                    verdict = grammar_work.read_frame(self.process.stdout)
++            except (OSError, ValueError):
++                verdict = None
++            if verdict is None:
++                self.reap()  # ended: at its deadline, or by the kernel where the memory ran out, or it crashed
++                self._fail(job, Overran())
++            else:
++                with self.lock:
++                    if not job.future.done():
++                        job.future.set_result(verdict)
++                if self.resident() > self.pool.recycle:
++                    self.reap()
++            return False
++        except BaseException:
++            self._fail(job, Overran())
++            raise
++
++
++class TokenizerUnavailable(Exception):
++    """The engine's tokenizer could not be described for the helpers (tried again; no helper is made without it where one was asked for)."""
++
++
++class GrammarHelpers:
++    """The pool. `command` is the helper's command line, `tokenizer_info` a function that gives what a helper compiles by:
++    {"tokenizer_info": the engine's filtered description (JSON text), "full_tokenizer_info": its full-vocabulary one,
++    "disable_any_whitespace": the engine's option}, as `XgrammarBackend` builds them; None where jobs are to be parsed and
++    not compiled."""
++
++    def __init__(self, helpers: int = HELPERS, waiting: int = WAITING, command: list[str] | None = None,
++                 env: dict[str, str] | None = None, threads: int = 4, recycle: int = RECYCLE_BYTES) -> None:
++        self.helpers, self.waiting = helpers, waiting
++        self.recycle = recycle
++        self.command = command or COMMAND
++        self.env = env or {}
++        self.threads = threads
++        self.jobs: queue.Queue[_Job | None] = queue.Queue()
++        self.count_jobs: queue.Queue[_Job | None] = queue.Queue()
++        self.count_lanes: list[_Lane] = []
++        self._queue_lock = threading.Lock()  # the check of the line's length and the job's place in it are one step; and the pool's closing
++        self._closed = False
++        self.lanes: list[_Lane] = []
++        self._tokenizer_info: Callable[[], dict | None] = lambda: None
++        self._lock = threading.Lock()  # the lanes; never held for the tokenizer, which a lane builds for seconds
++        self._info_lock = threading.Lock()
++        self._info_cache: list[dict | None] = []
++        self._info_failed = False
++
++    def configure(self, tokenizer_info: Callable[[], dict | None]) -> None:
++        """What the helpers are told of the engine's tokenizer when they start: a function, run by a helper's own thread."""
++        self._tokenizer_info = tokenizer_info
++
++    def tokenizer_info(self) -> dict | None:
++        """The tokenizer as the helpers are told of it: what the engine's function says, kept (None where it says none: jobs are read, not
++        compiled). Where the function fails the failure is not kept: a helper is not made without a tokenizer that was to be given, and the lane
++        asks again at its next round (a helper that could not compile would be offered as ready, and every valid grammar would be compiled by the
++        engine after all)."""
++        with self._info_lock:
++            if not self._info_cache:
++                try:
++                    self._info_cache.append(self._tokenizer_info())
++                except Exception:
++                    if not self._info_failed:
++                        logger.error("The helpers of the grammar work could not be given the tokenizer; they are made when it can be.")
++                        self._info_failed = True
++                    raise TokenizerUnavailable() from None
++            return self._info_cache[0]
++
++    def start(self) -> None:
++        """The helpers, started (they read the tokenizer's description for some seconds): the first request finds them ready."""
++        with self._lock:
++            while len(self.lanes) < self.helpers and not self._closed:
++                lane = _Lane(self, len(self.lanes))
++                self.lanes.append(lane)
++                lane.start()
++            while len(self.count_lanes) < COUNT_HELPERS and not self._closed:
++                lane = _Lane(self, len(self.count_lanes), counting=True)
++                self.count_lanes.append(lane)
++                lane.start()
++
++    def stop(self, seconds: float = 5.0) -> None:
++        """Every helper ended and waited for, busy or idle, and every lane's thread joined (within `seconds` in all): the pool takes no more jobs from
++        here (one that comes is told the server is busy), a job that waited is cancelled, one that ran is answered as one whose helper ended. A lane
++        owns its helper from its making to its end, so a helper a lane makes as this runs is ended by the lane when it sees the stop, and none is
++        reaped from here while its lane may still be using its pipes. Called by the engine as it shuts down."""
++        with self._queue_lock:
++            self._closed = True
++        with self._lock:
++            lanes, self.lanes = self.lanes + self.count_lanes, []
++            self.count_lanes = []
++        for lane in lanes:
++            lane.stopping = True
++        for line in (self.jobs, self.count_jobs):
++            while True:  # the jobs that wait never begin
++                try:
++                    job = line.get_nowait()
++                except queue.Empty:
++                    break
++                if job is not None:
++                    job.future.cancel()
++        for lane in lanes:
++            lane.jobs.put(None)
++            lane.kill()
++        end = time.monotonic() + seconds
++        for lane in lanes:
++            lane.join(max(0.0, end - time.monotonic()))
++        for lane in lanes:
++            if lane.is_alive():
++                lane.kill()  # (the helper it holds now, if it made one since: its own end reaps it)
++
++    def pids(self, counting: bool = False) -> list[int]:
++        """The processes of the generation helpers (of the count's helper, where `counting`) that are alive."""
++        return [lane.process.pid for lane in (self.count_lanes if counting else self.lanes) if lane.process is not None and lane.process.poll() is None]
++
++    # --- the callers' side ---------------------------------------------------------------------------------------------
++    def _submit(self, steps: list, deadline: float | None = None, counting: bool = False) -> _Job:
++        if self._closed:
++            raise Busy()
++        if len(self.lanes) < self.helpers or len(self.count_lanes) < COUNT_HELPERS:
++            self.start()
++        job = _Job(steps, deadline)
++        line, bound = (self.count_jobs, COUNT_WAITING) if counting else (self.jobs, self.waiting)
++        with self._queue_lock:  # the line's length is read and the job put in it in one step, whoever else is putting one
++            if self._closed or line.qsize() >= bound:
++                raise Busy()
++            line.put(job)
++        return job
++
++    @staticmethod
++    def _left(job: _Job, deadline: float, compile_budget: float | None = None) -> float | None:
++        """Seconds a caller may wait before it looks at the job again, or None where the job's time is out. A job that waits for
++        a helper has WAIT_SECONDS to be taken, and is looked at again within a quarter of a second, since it may begin in any
++        moment and its deadline runs from then; one that runs has its deadline from when it began."""
++        now = time.monotonic()
++        started = job.started
++        if started is None:
++            left = min(job.submitted + WAIT_SECONDS - now, LOOK_AGAIN_SECONDS)
++        elif job.compiling is not None:
++            left = job.compiling + (deadline if compile_budget is None else compile_budget) - now  # the compilation's own budget, from its beginning
++        else:
++            left = started + deadline - now
++        return left if left > 0 else None
++
++    def _out_of_time(self, job: _Job) -> Exception:
++        """The job's time is out: a job still waiting is cancelled (Busy), one that runs is ended with its helper (TooHeavy where it was reading: the
++        request's own; Overran where it was compiling: the server's)."""
++        if job.future.cancel():
++            return Busy()
++        lane = job.lane
++        if lane is not None:
++            lane.end_job(job)
++        return Overran() if job.compiling is not None else TooHeavy()
++
++    def read(self, steps: list, deadline: float, compile_budget: float | None = None, counting: bool = False) -> dict:
++        """The verdict of a job, waited for here (a thread that may wait: not the event loop's)."""
++        job = self._submit(steps, deadline, counting)
++        while True:
++            left = self._left(job, deadline, compile_budget)
++            if left is None:
++                raise self._out_of_time(job)
++            try:
++                return self._verdict(job.future.result(timeout=left))
++            except concurrent.futures.TimeoutError:
++                continue
++
++    async def read_async(self, steps: list, deadline: float, compile_budget: float | None = None, counting: bool = False) -> dict:
++        """The same, awaited: the event loop goes on with every stream and the statistics while a helper works. `counting` is the read of the grammar of
++        a count of a conversation: the count's own helper and line, never behind the generations' (a count is no generation)."""
++        job = self._submit(steps, deadline, counting)
++        waiting = asyncio.wrap_future(job.future)
++        try:
++            while True:
++                left = self._left(job, deadline, compile_budget)
++                if left is None:
++                    raise self._out_of_time(job)
++                try:
++                    return self._verdict(await asyncio.wait_for(asyncio.shield(waiting), left))
++                except asyncio.TimeoutError:
++                    continue
++        finally:
++            # Whether the caller went (its client did), or the time is out: a job that has not begun never will, and a verdict
++            # nobody awaits is none to be told of.
++            if not waiting.done():
++                waiting.cancel()
++            if job.started is not None and not job.future.done():
++                # A job that runs has no caller to end it at its deadline now: it is ended then, here.
++                self._end_when_due(job, deadline, compile_budget)
++
++    def _end_when_due(self, job: _Job, deadline: float, compile_budget: float | None) -> None:
++        """A job whose caller went is ended when its time is out, which is looked at again as it comes (a job that reads begins its compilation, and
++        its time is then the compile budget's, from that moment)."""
++        if job.future.done():
++            return
++        left = self._left(job, deadline, compile_budget)
++        if left is None:
++            self._out_of_time(job)
++            return
++        asyncio.get_running_loop().call_later(left, self._end_when_due, job, deadline, compile_budget)
++
++    @staticmethod
++    def _verdict(verdict: dict) -> dict:
++        if verdict.get("ok"):
++            return verdict
++        if verdict.get("heavy"):
++            raise Overran()
++        raise Parsed(verdict["at"], verdict["error"])
++
++
++HELPER_POOL = GrammarHelpers()
+diff --git a/vllm/v1/structured_output/grammar_work.py b/vllm/v1/structured_output/grammar_work.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/v1/structured_output/grammar_work.py
+@@ -0,0 +1,223 @@
++# SPDX-License-Identifier: Apache-2.0
++"""A request's grammar, read and compiled where it can be killed (D41; the reference's patch 81).
++
++This file is two things. As a module of vLLM it holds what is done to a grammar, once, for every process that does it:
++`read_one` (the parse the API server holds a request to) and `compile_spec` (the compilation, which the engine's
++`XgrammarBackend.compile_grammar` and a helper both call, so that what a helper compiles is what the engine would). As a
++program (`python3 -I -B grammar_work.py`, run by `grammar_helpers.py`) it is a helper process: it reads jobs from its
++standard input, one at a time, does them and answers on a descriptor of its own, so that a job that does not finish is
++ended with the process and nothing else is lost.
++
++A helper imports nothing of vLLM (xgrammar alone, and Python's own library): it is a process of its own, dumps no core,
++and is the first the kernel ends where the container's memory runs out. It keeps no request: its standard error and
++output are the null device, and what it answers about a job is its verdict (done, or the failing step and xgrammar's own
++words, which the request's own caller is answered with as before).
++
++vLLM 0.34.0 compiles with two compilers: one whose tokenizer info has every special token filtered out (JSON, regex,
++EBNF), and one with the full vocabulary (structural tags and Lark grammars, which may name special tokens). A helper is
++given both, and the engine takes a compiled grammar back with the info it was compiled for.
++
++Removed when xgrammar bounds the time and memory of a read and a compilation itself.
++"""
++
++from __future__ import annotations
++
++import json
++import os
++import re
++import struct
++
++PARSE_KINDS = ("regex", "ebnf", "lark", "json_schema", "structural_tag")
++
++
++def is_lark(grammar: str) -> bool:
++    """`vllm.v1.structured_output.utils.grammar_is_likely_lark`, copied (a helper imports no vLLM): the engine's choice of
++    compiler for a grammar. Held equal to it by tests/v1/structured_output/test_grammar_helpers.py."""
++    if not grammar or not isinstance(grammar, str):
++        return False
++    for line in grammar.split("\n"):
++        line = re.sub(r"(#|//).*$", "", line).strip()
++        if not line:
++            continue
++        if "::=" in line:
++            return False
++    return True
++
++
++def read_one(xgr, kind: str, argument: str) -> None:
++    """The parse of one grammar of a request (nothing of it is kept): the API server's check that xgrammar can read it."""
++    if kind == "regex":
++        xgr.Grammar.from_regex(argument)
++    elif kind == "ebnf":
++        xgr.Grammar.from_ebnf(argument)
++    elif kind == "lark":
++        xgr.Grammar.from_lark(argument)
++    elif kind == "json_schema":
++        xgr.Grammar.from_json_schema(json.loads(argument))
++    elif kind == "structural_tag":
++        s_tag = json.loads(argument)
++        if "structures" in s_tag:
++            tags = [
++                xgr.StructuralTagItem(begin=s["begin"], schema=json.dumps(s["schema"]), end=s["end"])
++                for s in s_tag["structures"]
++            ]
++            xgr.Grammar.from_structural_tag(tags, s_tag["triggers"])
++        else:
++            xgr.Grammar.from_structural_tag(argument)
++    else:
++        raise ValueError("no such kind of grammar to read")
++
++
++def uses_full_vocabulary(kind: str, spec: str) -> bool:
++    """Whether a grammar of `kind` (a StructuredOutputOptions name) is compiled with the full vocabulary's compiler."""
++    return kind == "STRUCTURAL_TAG" or (kind == "GRAMMAR" and is_lark(spec))
++
++
++def compile_spec(xgr, compiler, full_compiler, kind: str, spec: str, disable_any_whitespace: bool, regex=None):
++    """The compilation of one request's grammar by `kind` (a StructuredOutputOptions name), as vLLM 0.34.0's
++    `XgrammarBackend.compile_grammar` makes it. `regex`, where given, compiles a pattern in place of the compiler's (the
++    engine's own deadline on it)."""
++    separators = (",", ":") if disable_any_whitespace else None
++    if kind == "JSON":
++        return compiler.compile_json_schema(spec, any_whitespace=not disable_any_whitespace, separators=separators)
++    if kind == "JSON_OBJECT":
++        return compiler.compile_json_schema(
++            '{"type": "object"}', any_whitespace=not disable_any_whitespace, separators=separators
++        )
++    if kind == "GRAMMAR":
++        if is_lark(spec):
++            return full_compiler.compile_lark(spec)
++        return compiler.compile_grammar(spec)
++    if kind == "REGEX":
++        return (regex or compiler.compile_regex)(spec)
++    if kind == "STRUCTURAL_TAG":
++        s_tag = json.loads(spec)
++        if "structures" in s_tag:
++            tags = [
++                xgr.StructuralTagItem(begin=s["begin"], schema=json.dumps(s["schema"]), end=s["end"])
++                for s in s_tag["structures"]
++            ]
++            return full_compiler.compile_structural_tag(tags, s_tag["triggers"])
++        return full_compiler.compile_structural_tag(spec)
++    raise ValueError("grammar is not of a supported kind")
++
++
++# --- the helper process ---------------------------------------------------------------------------------------------
++# The two ends talk in frames: eight bytes of length (big-endian), then that many bytes of JSON.
++HEADER = struct.Struct(">Q")
++# The most one frame may hold: a request's grammar is part of its body (at most 2.3 GB, D35), and a tokenizer's
++# description is some MB.
++FRAME_MAX = 8 << 30
++
++
++def read_frame(stream) -> object | None:
++    """The next frame's JSON, or None at the end of the stream (the parent went, or ended this process)."""
++    head = stream.read(HEADER.size)
++    if len(head) < HEADER.size:
++        return None
++    (size,) = HEADER.unpack(head)
++    if size > FRAME_MAX:
++        return None
++    data = stream.read(size)
++    return json.loads(data) if len(data) == size else None
++
++
++def write_frame(stream, value: object) -> None:
++    data = json.dumps(value).encode("utf-8")
++    stream.write(HEADER.pack(len(data)) + data)
++    stream.flush()
++
++
++# The address space a helper may hold: the tokenizer's two descriptions and two compilers take some hundreds of MB, and a
++# grammar a window allows compiles in well under this (a JSON enum of 100,000 values: under 1 GB).
++HELPER_BYTES = 6 << 30
++
++
++def safe_process() -> None:
++    """What every process of the server is made before it holds a request (D29: no core of it, read back), and the first
++    the kernel ends where the container's memory is gone; it does not outlive the API server that started it."""
++    import ctypes
++    import resource
++
++    libc = ctypes.CDLL(None, use_errno=True)
++    try:
++        with open("/proc/self/coredump_filter", "w") as file:
++            file.write("0")
++    except OSError:
++        pass
++    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
++    libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE 0
++    if libc.prctl(3, 0, 0, 0, 0) != 0 or resource.getrlimit(resource.RLIMIT_CORE) != (0, 0):  # PR_GET_DUMPABLE
++        os._exit(1)
++    # A helper's memory is bounded by itself: a grammar that needs more fails in the helper (MemoryError: the job is
++    # answered as the server's retryable failure), never pressing on the container's other processes (D41).
++    limit = int(os.environ.get("INKLING_GRAMMAR_HELPER_BYTES", str(HELPER_BYTES)))
++    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
++    try:  # the kernel ends this one first where the cgroup is out of memory, never the engine or the API server
++        with open("/proc/self/oom_score_adj", "w") as file:
++            file.write("1000")
++    except OSError:
++        pass
++    libc.prctl(1, 9, 0, 0, 0)  # PR_SET_PDEATHSIG, SIGKILL
++    # The death signal is for the parent that was there when it was set: one that ended before is checked here.
++    parent = os.environ.get("INKLING_GRAMMAR_PARENT", "")
++    if parent.isdigit() and os.getppid() != int(parent):
++        os._exit(1)
++
++
++def run(xgr, compilers, steps, on_phase=None) -> dict:
++    """One job: its steps in order. {"ok": True} where every step finished, with `compiled` (the compiled grammar,
++    serialized, for the engine's matcher to take up as it is) where the job compiled one; {"ok": False, "at": index,
++    "error": words} where a parse or the compilation raised; {"ok": False, "heavy": True} where the memory ran out.
++    `on_phase` is told "compile" as the compilation begins (it has a budget of its own)."""
++    told = {"ok": True}
++    for at, step in enumerate(steps):
++        try:
++            if step[0] == "parse":
++                read_one(xgr, step[1], step[2])
++            elif step[0] == "compile" and compilers is not None:
++                if on_phase is not None:
++                    on_phase("compile")
++                compiler, full_compiler, disable_any_whitespace = compilers
++                compiled = compile_spec(xgr, compiler, full_compiler, step[1], step[2], disable_any_whitespace)
++                told["compiled"] = compiled.serialize_json()
++        except MemoryError:
++            return {"ok": False, "heavy": True}
++        except Exception as error:
++            return {"ok": False, "at": at, "error": str(error)}
++    return told
++
++
++def main() -> None:
++    inbound = os.fdopen(os.dup(0), "rb")
++    outbound = os.fdopen(os.dup(1), "wb")
++    null = os.open(os.devnull, os.O_RDWR)
++    os.dup2(null, 0)
++    os.dup2(null, 1)
++    os.dup2(null, 2)
++    safe_process()
++    import xgrammar as xgr
++
++    first = read_frame(inbound)
++    if not isinstance(first, dict):
++        return
++    compilers = None
++    if first.get("tokenizer_info"):
++        threads = int(first.get("threads", 4))
++        info = xgr.TokenizerInfo.deserialize_json(first["tokenizer_info"])
++        compiler = xgr.GrammarCompiler(info, max_threads=threads, cache_enabled=False)
++        full_compiler = compiler
++        if first.get("full_tokenizer_info"):
++            full_info = xgr.TokenizerInfo.deserialize_json(first["full_tokenizer_info"])
++            full_compiler = xgr.GrammarCompiler(full_info, max_threads=threads, cache_enabled=False)
++        compilers = (compiler, full_compiler, bool(first.get("disable_any_whitespace")))
++    write_frame(outbound, {"ready": True, "compiles": compilers is not None})
++    while True:
++        job = read_frame(inbound)
++        if job is None:
++            return
++        write_frame(outbound, run(xgr, compilers, job["steps"], lambda phase: write_frame(outbound, {"phase": phase})))
++
++
++if __name__ == "__main__":
++    main()

@@ -1,0 +1,250 @@
+diff --git a/vllm/renderers/inkling.py b/vllm/renderers/inkling.py
+--- a/vllm/renderers/inkling.py
++++ b/vllm/renderers/inkling.py
+@@ -14,8 +14,11 @@ input-processing library (mistral-common style) later.
+ """
+ 
+ import contextlib
++import re
++from collections.abc import Callable
+ 
+ from vllm.exceptions import VLLMValidationError
++from vllm.inputs import TextPrompt, TokensPrompt
+ from vllm.config import VllmConfig
+ from vllm.logger import init_logger
+ from vllm.renderers.chat_utils import (
+@@ -38,7 +41,7 @@ from .inkling_encoding import (
+ )
+ from .inputs import DictPrompt
+ from .inputs.preprocess import parse_dec_only_prompt
+-from .params import ChatParams
++from .params import ChatParams, TokenizeParams
+ 
+ logger = init_logger(__name__)
+ 
+@@ -77,6 +80,98 @@ def _resolve_inkling2_reasoning_effort(value: object) -> float:
+     return float(effort)
+ 
+ 
++def _inkling2_text_encoder(tokenizer: HfTokenizer) -> Callable[[str], list[int]]:
++    """Text encoded as Thinking Machines' renderer encodes it (D66).
++
++    The model's ``tokenizer.json`` (and ``tiktoken/tokenizer.model`` read as
++    rank-order BPE) splits some runs of punctuation and whitespace otherwise
++    than TML's own tokenizer (``tml_renderers``' H200k, an adaptive BPE over
++    the same vocabulary): `` ----------`` is `` ----``/``------`` to TML and to
++    the model, `` ``/``--------``/``--`` to tokenizer.json. The model writes
++    TML's split, so a prompt, and its own earlier turns sent back, are encoded
++    with TML's tokenizer. Text never encodes to framing tokens
++    (``encode_ordinary``), as ``split_special_tokens`` did.
++    """
++    try:
++        from tml_renderers.tokenizers import H200kBaseChatTokenizer
++    except ImportError as e:
++        raise RuntimeError(
++            "Inkling2 needs tml-renderers (Thinking Machines' tokenizer) to "
++            "encode prompts as the model was trained"
++        ) from e
++    tml = H200kBaseChatTokenizer()
++    # The two must share the vocabulary: every ordinary id spelled alike
++    # (tokenizer.json spells bytes in the byte-level alphabet).
++    byte_of = {c: b for b, c in _byte_level_alphabet().items()}
++    added = set(tokenizer.added_tokens_decoder)
++    for spelling, token_id in tokenizer.get_vocab().items():
++        if token_id in added:
++            continue
++        if bytes(byte_of[c] for c in spelling) != tml.decode_bytes([token_id]):
++            raise RuntimeError(
++                f"tml-renderers' tokenizer spells id {token_id} otherwise than "
++                "the model's tokenizer"
++            )
++    return tml.encode_ordinary
++
++
++def _byte_level_alphabet() -> dict[int, str]:
++    """GPT-2's byte-level alphabet: byte -> the character tokenizer.json uses."""
++    keep = [*range(33, 127), *range(161, 173), *range(174, 256)]
++    chars, n = list(keep), 0
++    for b in range(256):
++        if b not in keep:
++            keep.append(b)
++            chars.append(256 + n)
++            n += 1
++    return {b: chr(c) for b, c in zip(keep, chars)}
++
++
++class _RawTextEncoder:
++    """A raw text prompt (Completions, /tokenize) as the HF tokenizer reads it,
++    with TML's tokenizer for the text (D66): an added token's spelling is that
++    token, as HF matches it (leftmost, longest; none of Inkling's strips or
++    normalizes), and the text between is ``encode_ordinary``'s. Truncation is
++    HF's: to ``max_length`` ids from the tokenizer's truncation side.
++    """
++
++    def __init__(
++        self, tokenizer: HfTokenizer, encode_text: Callable[[str], list[int]]
++    ) -> None:
++        decoder = tokenizer.added_tokens_decoder
++        for token_id, token in decoder.items():
++            if token.lstrip or token.rstrip or token.normalized or token.single_word:
++                raise RuntimeError(
++                    f"added token {token.content!r} ({token_id}) is matched with "
++                    "rules this encoder does not apply"
++                )
++        self._ids = {token.content: token_id for token_id, token in decoder.items()}
++        self._pattern = re.compile(
++            "|".join(re.escape(t) for t in sorted(self._ids, key=len, reverse=True))
++        )
++        self._encode_text = encode_text
++        self._side = tokenizer.truncation_side
++        # HF adds nothing around a prompt for this tokenizer; were that to
++        # change, this encoder would have to add it too.
++        if tokenizer.encode("", add_special_tokens=True):
++            raise RuntimeError("the tokenizer adds tokens around a prompt")
++
++    def __call__(self, text: str, kwargs: dict) -> list[int]:
++        ids: list[int] = []
++        at = 0
++        for match in self._pattern.finditer(text):
++            if match.start() > at:
++                ids += self._encode_text(text[at : match.start()])
++            ids.append(self._ids[match.group()])
++            at = match.end()
++        if at < len(text):
++            ids += self._encode_text(text[at:])
++        max_length = kwargs.get("max_length")
++        if kwargs.get("truncation") and max_length is not None and len(ids) > max_length:
++            ids = ids[:max_length] if self._side == "right" else ids[-max_length:]
++        return ids
++
++
+ class _HfBackedTmlTokenizer:
+     """Adapts an HF tokenizer to the encoding core's tokenizer protocol.
+ 
+@@ -86,12 +181,16 @@ class _HfBackedTmlTokenizer:
+     """
+ 
+     def __init__(
+-        self, tokenizer: HfTokenizer, split_special_tokens: bool = False
++        self,
++        tokenizer: HfTokenizer,
++        split_special_tokens: bool = False,
++        text_encoder: Callable[[str], list[int]] | None = None,
+     ) -> None:
+         self._tokenizer = tokenizer
+         self._encode_kwargs = (
+             {"split_special_tokens": True} if split_special_tokens else {}
+         )
++        self._text_encoder = text_encoder
+ 
+         vocab = tokenizer.get_vocab()
+         special_ids: dict[str, int] = {}
+@@ -110,6 +209,8 @@ class _HfBackedTmlTokenizer:
+         self._special_ids = special_ids
+ 
+     def encode_text(self, text: str) -> list[int]:
++        if self._text_encoder is not None:
++            return self._text_encoder(text)
+         return self._tokenizer.encode(
+             text, add_special_tokens=False, **self._encode_kwargs
+         )
+@@ -134,8 +235,18 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
+         self._is_inkling2 = getattr(
+             self.model_config.hf_config, "model_type", None
+         ) in ("inkling2", "inkling2_loop")
++        text_encoder = (
++            _inkling2_text_encoder(self.get_tokenizer()) if self._is_inkling2 else None
++        )
+         self._inkling_tokenizer = _HfBackedTmlTokenizer(
+-            self.get_tokenizer(), split_special_tokens=self._is_inkling2
++            self.get_tokenizer(),
++            split_special_tokens=self._is_inkling2,
++            text_encoder=text_encoder,
++        )
++        self._raw_text_encoder = (
++            _RawTextEncoder(self.get_tokenizer(), text_encoder)
++            if text_encoder is not None
++            else None
+         )
+         self._render_async = make_async(self._render, executor=self._executor)
+ 
+@@ -184,6 +295,25 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
+             logger.exception("Error while rendering Inkling chat messages")
+             raise
+ 
++    def _tokenize_prompt(
++        self,
++        prompt: TextPrompt,
++        params: TokenizeParams,
++    ) -> TokensPrompt:
++        if self._raw_text_encoder is None:
++            return super()._tokenize_prompt(prompt, params)
++        # No offsets: this renderer never produces them (_can_produce_offsets).
++        token_ids = self._raw_text_encoder(prompt["prompt"], params.get_encode_kwargs())
++        return self._build_tokens_prompt(token_ids, prompt)
++
++    @property
++    def encode_plain_text(self) -> Callable[[str], list[int]] | None:
++        """Plain text as the model was trained to read it (Inkling-2: TML's
++        ``encode_ordinary``, D66); None where it is the tokenizer's own."""
++        if self._raw_text_encoder is None:
++            return None
++        return self._inkling_tokenizer.encode_text
++
+     def get_eos_token_id(self) -> int | None:
+         eos_token_id = super().get_eos_token_id()
+         if eos_token_id is None:
+diff --git a/vllm/sampling_params.py b/vllm/sampling_params.py
+--- a/vllm/sampling_params.py
++++ b/vllm/sampling_params.py
+@@ -5,6 +5,7 @@
+ import copy
+ import json as json_mod
+ import math
++from collections.abc import Callable
+ from dataclasses import field
+ from enum import Enum, IntEnum
+ from functools import cached_property
+@@ -887,7 +888,14 @@ class SamplingParams(
+                 parameter="stop_token_ids",
+             )
+ 
+-    def update_from_tokenizer(self, tokenizer: TokenizerLike) -> None:
++    def update_from_tokenizer(
++        self,
++        tokenizer: TokenizerLike,
++        encode_text: Callable[[str], list[int]] | None = None,
++    ) -> None:
++        """``encode_text``: the renderer's encoding of plain text, where it is
++        not ``tokenizer.encode``'s (Inkling-2: TML's tokenizer, D66), so a
++        bad word is banned as the model would write it."""
+         if not self.bad_words:
+             return
+         self._bad_words_token_ids = []
+@@ -899,8 +907,10 @@ class SamplingParams(
+             for add_prefix_space in [False, True]:
+                 prefix = " " if add_prefix_space else ""
+                 prompt = prefix + bad_word.lstrip()
+-                prompt_token_ids = tokenizer.encode(
+-                    text=prompt, add_special_tokens=False
++                prompt_token_ids = (
++                    encode_text(prompt)
++                    if encode_text is not None
++                    else tokenizer.encode(text=prompt, add_special_tokens=False)
+                 )
+ 
+                 if not prompt_token_ids:
+diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
+--- a/vllm/v1/engine/input_processor.py
++++ b/vllm/v1/engine/input_processor.py
+@@ -571,7 +571,9 @@ class InputProcessor:
+                 self.renderer.get_eos_token_id(),
+             )
+             if self.tokenizer is not None:
+-                sampling_params.update_from_tokenizer(self.tokenizer)
++                sampling_params.update_from_tokenizer(
++                    self.tokenizer, getattr(self.renderer, "encode_plain_text", None)
++                )
+             # The runner's limits, checked before the engine is asked (D48).
+             sampling_params.verify_engine_limits()
+             if sampling_params.trace_decode_token_ids:

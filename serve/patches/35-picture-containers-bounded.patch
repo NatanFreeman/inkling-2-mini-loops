@@ -1,0 +1,74 @@
+diff --git a/vllm/multimodal/image.py b/vllm/multimodal/image.py
+--- a/vllm/multimodal/image.py
++++ b/vllm/multimodal/image.py
+@@ -53,6 +53,56 @@ def unreadable_picture() -> Exception:
+     return VLLMValidationError(UNREADABLE_PICTURE, parameter="image")
+ 
+ 
++# What a PNG or a GIF may hold before Pillow reads it (D50). Pillow reads every chunk of a PNG and every block before a
++# GIF's first picture, whatever they are: measured on the 0.34.0 image (Pillow 13.0.0), a PNG of 20,000,000 empty
++# chunks (a 240 MB body, an 8x8 picture) took 39.9 s and 4.6 GiB to read, 2 s and 230 MiB for each million. A PNG holds
++# a dozen chunks besides its data, and its data in chunks of 8 KiB or more (a 100 MB picture: 12,000); a GIF has under
++# a hundred blocks before its picture, and its comments are a few words.
++MAX_PNG_CHUNKS = 1_000_000
++MAX_GIF_BLOCKS = 100_000
++MAX_GIF_COMMENT_BYTES = 65_535
++CROWDED_PICTURE = (
++    f"An image holds more parts than a picture needs: send it again saved as a plain {PICTURE_FORMAT_WORDS}."
++)
++
++
++def crowded_container(data: bytes) -> bool:
++    """Whether a PNG holds more than MAX_PNG_CHUNKS chunks, or a GIF more than MAX_GIF_BLOCKS extension blocks or
++    MAX_GIF_COMMENT_BYTES of comments before its first picture: walked by the formats' public layout, before Pillow.
++    A container the walk cannot follow (cut short, not a block) is not judged here: Pillow's reading refuses it."""
++    size = len(data)
++    if data[:8] == b"\x89PNG\r\n\x1a\n":
++        at, chunks = 8, 0
++        while at + 8 <= size:
++            chunks += 1
++            if chunks > MAX_PNG_CHUNKS:
++                return True
++            length, kind = struct.unpack_from(">I4s", data, at)
++            if kind == b"IEND":
++                break
++            at += 12 + length
++        return False
++    if data[:6] in (b"GIF87a", b"GIF89a") and size >= 14:
++        packed = data[10]
++        at = 13 + (3 * (2 << (packed & 7)) if packed & 0x80 else 0)  # the screen descriptor and its colour table
++        comment = blocks = 0
++        while at + 2 <= size and data[at] == 0x21:  # an extension; the first picture (0x2C) or the end ends the walk
++            label, at = data[at + 1], at + 2
++            while at < size:
++                blocks += 1
++                if blocks > MAX_GIF_BLOCKS:
++                    return True
++                length, at = data[at], at + 1
++                if length == 0:
++                    break
++                if label == 0xFE:
++                    comment += length
++                    if comment > MAX_GIF_COMMENT_BYTES:
++                        return True
++                at += length
++    return False
++
++
+ def open_image(fp: Any) -> Image.Image:
+     """Open image bytes/files with the serving format allowlist."""
+     return Image.open(fp, formats=ALLOWED_IMAGE_FORMATS)
+@@ -61,7 +111,12 @@ def open_image(fp: Any) -> Image.Image:
+ def open_picture(data: bytes) -> Image.Image:
+     """A request's picture opened (its header read, nothing decoded) as Inkling's decoder reads it: in one of the
+     five formats, a JPEG without its end marker given one (Inkling2's own rule, from vLLM main: such a JPEG is read,
+-    as TML's renderer reads it). Raises the server's refusal (D49)."""
++    as TML's renderer reads it). Raises the server's refusal (D49); a PNG or GIF of more parts than a picture needs is
++    refused before Pillow reads it (D50)."""
++    if crowded_container(data):
++        from vllm.exceptions import VLLMValidationError
++
++        raise VLLMValidationError(CROWDED_PICTURE, parameter="image")
+     if data.startswith(b"\xff\xd8") and not data.endswith(b"\xff\xd9"):
+         data += b"\xff\xd9"
+     try:

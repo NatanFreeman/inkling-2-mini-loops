@@ -1,0 +1,95 @@
+diff --git a/vllm/v1/structured_output/grammar_helpers.py b/vllm/v1/structured_output/grammar_helpers.py
+--- a/vllm/v1/structured_output/grammar_helpers.py
++++ b/vllm/v1/structured_output/grammar_helpers.py
+@@ -306,6 +306,8 @@ class GrammarHelpers:
+         self._info_lock = threading.Lock()
+         self._info_cache: list[dict | None] = []
+         self._info_failed = False
++        self.memory_limit = grammar_work.HELPER_BYTES
++        self._watcher: threading.Thread | None = None
+ 
+     def configure(self, tokenizer_info: Callable[[], dict | None]) -> None:
+         """What the helpers are told of the engine's tokenizer when they start: a function, run by a helper's own thread."""
+@@ -327,8 +329,22 @@ class GrammarHelpers:
+                     raise TokenizerUnavailable() from None
+             return self._info_cache[0]
+ 
++    def _watch_memory(self) -> None:
++        """Every helper's resident memory, looked at five times a second: one past `memory_limit` is ended (its job is the
++        server's Overran, a retryable 503), so that one caller's grammar never takes the container's memory (D41)."""
++        while not self._closed:
++            with self._lock:
++                lanes = list(self.lanes) + list(self.count_lanes)
++            for lane in lanes:
++                if lane.process is not None and lane.process.poll() is None and lane.resident() > self.memory_limit:
++                    lane.kill()
++            time.sleep(0.2)
++
+     def start(self) -> None:
+         """The helpers, started (they read the tokenizer's description for some seconds): the first request finds them ready."""
++        if self._watcher is None:
++            self._watcher = threading.Thread(target=self._watch_memory, name="grammar-helper-memory", daemon=True)
++            self._watcher.start()
+         with self._lock:
+             while len(self.lanes) < self.helpers and not self._closed:
+                 lane = _Lane(self, len(self.lanes))
+diff --git a/vllm/v1/structured_output/grammar_work.py b/vllm/v1/structured_output/grammar_work.py
+--- a/vllm/v1/structured_output/grammar_work.py
++++ b/vllm/v1/structured_output/grammar_work.py
+@@ -128,9 +128,18 @@ def write_frame(stream, value: object) -> None:
+     stream.flush()
+ 
+ 
+-# The address space a helper may hold: the tokenizer's two descriptions and two compilers take some hundreds of MB, and a
+-# grammar a window allows compiles in well under this (a JSON enum of 100,000 values: under 1 GB).
++# The memory a helper may hold, resident (watched by the pool, grammar_helpers.py): the tokenizer's two descriptions and
++# two compilers take some hundreds of MB, and a JSON enum of 100,000 values compiles in a peak of 1.1 GB. An address-space
++# limit is no measure of it: thread stacks and mappings reserve address space they never use, and xgrammar fails under
++# one where it would not have run short (evidence.md, D41).
+ HELPER_BYTES = 6 << 30
++# The most a compiled grammar may be, serialized, for the helper to hand it to the engine (one frame, held by the API
++# server, sent to the engine and read back there: three copies). A JSON enum of 100,000 values is 553 MB serialized: past
++# this the engine compiles the grammar itself, which the helper has shown to finish within its budget.
++ARTIFACT_MAX_BYTES = 64 << 20
++SERIALIZED_GROWTH_MOST = 40
++# Words of a native failure that is the server's want of memory or threads, whatever the step.
++SHORTAGE_WORDS = ("bad_alloc", "Resource temporarily unavailable", "Cannot allocate memory", "out of memory")
+ 
+ 
+ def safe_process() -> None:
+@@ -149,10 +158,6 @@ def safe_process() -> None:
+     libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE 0
+     if libc.prctl(3, 0, 0, 0, 0) != 0 or resource.getrlimit(resource.RLIMIT_CORE) != (0, 0):  # PR_GET_DUMPABLE
+         os._exit(1)
+-    # A helper's memory is bounded by itself: a grammar that needs more fails in the helper (MemoryError: the job is
+-    # answered as the server's retryable failure), never pressing on the container's other processes (D41).
+-    limit = int(os.environ.get("INKLING_GRAMMAR_HELPER_BYTES", str(HELPER_BYTES)))
+-    resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+     try:  # the kernel ends this one first where the cgroup is out of memory, never the engine or the API server
+         with open("/proc/self/oom_score_adj", "w") as file:
+             file.write("1000")
+@@ -180,11 +185,22 @@ def run(xgr, compilers, steps, on_phase=None) -> dict:
+                     on_phase("compile")
+                 compiler, full_compiler, disable_any_whitespace = compilers
+                 compiled = compile_spec(xgr, compiler, full_compiler, step[1], step[2], disable_any_whitespace)
+-                told["compiled"] = compiled.serialize_json()
++                # Serialized JSON runs from 2.4 to 40 times the grammar's own measure of itself (a 100,000-value
++                # enum: 229 MiB to 553 MB; 3,000 EBNF rules: 18 MiB to 707 MB): a grammar that could be too big to
++                # hand over is not serialized at all, and the engine compiles it.
++                if getattr(compiled, "memory_size_bytes", 0) * SERIALIZED_GROWTH_MOST <= ARTIFACT_MAX_BYTES:
++                    serialized = compiled.serialize_json()
++                    if len(serialized) <= ARTIFACT_MAX_BYTES:
++                        told["compiled"] = serialized
+         except MemoryError:
+             return {"ok": False, "heavy": True}
+         except Exception as error:
+-            return {"ok": False, "at": at, "error": str(error)}
++            words = str(error)
++            if step[0] == "compile" or any(w in words for w in SHORTAGE_WORDS):
++                # Every read of the grammar succeeded: a compilation that fails is the server's want (memory,
++                # threads), never a verdict on the request (a retryable 503).
++                return {"ok": False, "heavy": True}
++            return {"ok": False, "at": at, "error": words}
+     return told
+ 
+ 

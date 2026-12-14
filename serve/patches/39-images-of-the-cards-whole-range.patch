@@ -1,0 +1,141 @@
+diff --git a/vllm/models/inkling2/processing.py b/vllm/models/inkling2/processing.py
+--- a/vllm/models/inkling2/processing.py
++++ b/vllm/models/inkling2/processing.py
+@@ -21,7 +21,7 @@ from transformers.feature_extraction_utils import BatchFeature
+ 
+ from vllm.config.multimodal import MultiModalDummyOptions
+ from vllm.inputs import MultiModalDataDict
+-from vllm.multimodal.image import load_picture, open_picture
++from vllm.multimodal.image import MAX_IMAGE_SIDE, load_picture, open_picture
+ from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
+ from vllm.multimodal.media import MediaWithBytes
+ from vllm.multimodal.parse import (
+@@ -46,8 +46,9 @@ IMAGE_PLACEHOLDER = "<|content_image|>"
+ IMAGE_PAD_ID = 200054
+ 
+ PATCH_SIZE = 40
+-# Dummy (profiling) images are at most this many pixels per side.
+-MAX_DUMMY_IMAGE_SIDE = 2048
++# Dummy (profiling) images are at most this many pixels per side: the largest image served (D54; vLLM main
++# profiles at 2,048, which sizes the encoder's cache for 2,704 tokens and refuses every larger image).
++MAX_DUMMY_IMAGE_SIDE = MAX_IMAGE_SIDE
+ 
+ ImageInput: TypeAlias = bytes | Image.Image | MediaWithBytes | np.ndarray
+ 
+diff --git a/vllm/multimodal/image.py b/vllm/multimodal/image.py
+--- a/vllm/multimodal/image.py
++++ b/vllm/multimodal/image.py
+@@ -27,6 +27,9 @@ logger = init_logger(__name__)
+ # the model never saw a picture that came as one. Each of these five is decoded by Pillow in-process.
+ ALLOWED_IMAGE_FORMATS: tuple[str, ...] = ("BMP", "GIF", "JPEG", "PNG", "WEBP")
+ PICTURE_FORMAT_WORDS = "PNG, JPEG, WebP, GIF or BMP"
++# The model card's range for an image's width and height: "each image dimension should be between 40px to 4096px"
++# (D54). The encoder's cache is sized for one such image (103 x 103 cells), and a larger side is refused.
++MAX_IMAGE_SIDE = 4096
+ UNREADABLE_PICTURE = (
+     f"An image could not be read as {PICTURE_FORMAT_WORDS}: send it again as a complete file in one of those formats."
+ )
+diff --git a/vllm/multimodal/media/base.py b/vllm/multimodal/media/base.py
+--- a/vllm/multimodal/media/base.py
++++ b/vllm/multimodal/media/base.py
+@@ -15,6 +15,17 @@ import vllm.envs as envs
+ _T = TypeVar("_T")
+ 
+ 
++def _over_decode_budget() -> Exception:
++    """The refusal of a request whose pictures decode to more than a window of image tokens holds (D54), in this
++    server's words."""
++    from vllm.exceptions import VLLMValidationError
++
++    return VLLMValidationError(
++        "The images of this request are more than the context window holds: send fewer or smaller images.",
++        parameter="image",
++    )
++
++
+ class MediaDecodedBudget:
+     """Thread-safe decoded-media byte accumulator for one request."""
+ 
+@@ -34,10 +45,7 @@ class MediaDecodedBudget:
+                 available = limit - self.used - self._reserved
+                 if available >= max_bytes or self._reserved == 0:
+                     if available <= 0:
+-                        raise ValueError(
+-                            "Request decoded media exceeds "
+-                            "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES."
+-                        )
++                        raise _over_decode_budget()
+                     reserved = min(max_bytes, available)
+                     self._reserved += reserved
+                     return reserved
+@@ -53,11 +61,7 @@ class MediaDecodedBudget:
+             try:
+                 used = self.used + decoded_bytes
+                 if decoded_bytes > reserved or used > limit:
+-                    raise ValueError(
+-                        "Request decoded media exceeds "
+-                        f"VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES={limit} "
+-                        f"({used} bytes)."
+-                    )
++                    raise _over_decode_budget()
+                 self.used = used
+             finally:
+                 self._condition.notify_all()
+@@ -75,11 +79,7 @@ class MediaDecodedBudget:
+                 self._condition.wait()
+             used = self.used + decoded_bytes
+             if used > limit:
+-                raise ValueError(
+-                    "Request decoded media exceeds "
+-                    f"VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES={limit} "
+-                    f"({used} bytes)."
+-                )
++                raise _over_decode_budget()
+             self.used = used
+ 
+ 
+diff --git a/vllm/multimodal/media/image.py b/vllm/multimodal/media/image.py
+--- a/vllm/multimodal/media/image.py
++++ b/vllm/multimodal/media/image.py
+@@ -21,6 +21,7 @@ from vllm.utils.sparse_utils import (
+ )
+ 
+ from ..image import (
++    MAX_IMAGE_SIDE,
+     PICTURE_ERRORS,
+     convert_image_mode,
+     load_picture,
+@@ -125,6 +126,13 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
+         image = open_picture(data)
+         w, h = image.size
+         max_pixels = envs.VLLM_MAX_IMAGE_PIXELS
++        if max(w, h) > MAX_IMAGE_SIDE:
++            from vllm.exceptions import VLLMValidationError
++
++            raise VLLMValidationError(
++                f"An image is over {MAX_IMAGE_SIDE:,} pixels a side: send it smaller.",
++                parameter="image",
++            )
+         if max_pixels > 0 and w * h > max_pixels:
+             from vllm.exceptions import VLLMValidationError
+ 
+diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
+--- a/vllm/v1/engine/input_processor.py
++++ b/vllm/v1/engine/input_processor.py
+@@ -730,13 +730,10 @@ class InputProcessor:
+                     num_embeds = mm_position.get_num_embeds()
+                     num_embeds_by_hash[mm_hash] = num_embeds
+                     if num_embeds > self.mm_encoder_cache_size:
++                        # In this server's words, with nothing of its settings (D54).
+                         raise VLLMValidationError(
+-                            f"The {prompt_type} prompt contains a(n) {modality} item "
+-                            f"with {num_embeds} embedding tokens, which exceeds the "
+-                            f"pre-allocated encoder cache size "
+-                            f"{self.mm_encoder_cache_size}. Please reduce the input "
+-                            f"size or increase the encoder cache size "
+-                            f"by setting --limit-mm-per-prompt at startup."
++                            "An image is larger than this server reads: send it smaller.",
++                            parameter="image",
+                         )
+ 
+             # Without chunked prefill, the scheduler encodes all of a prompt's

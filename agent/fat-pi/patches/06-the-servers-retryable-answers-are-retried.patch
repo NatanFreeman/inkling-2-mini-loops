@@ -1,0 +1,29 @@
+--- a/node_modules/@earendil-works/pi-ai/dist/utils/retry.js	2026-11-29 09:43:19.533316471 +0200
++++ b/node_modules/@earendil-works/pi-ai/dist/utils/retry.js	2026-11-29 09:43:29.263832179 +0200
+@@ -24,12 +24,20 @@
+     "reply cut at its output limit",
+     "rate.?limit",
+     "too many requests",
+-    "429",
+-    "500",
+-    "502",
+-    "503",
+-    "504",
+-    "524",
++    // Inkling: status codes as whole numbers, so a deterministic refusal that quotes a count ("value=1500",
++    // "125003 input tokens") is not taken for a server failure.
++    "\\b429\\b",
++    "\\b500\\b",
++    "\\b502\\b",
++    "\\b503\\b",
++    "\\b504\\b",
++    "\\b524\\b",
++    // Inkling's server: a line of work (kv_scope) still busy with an earlier request is a 409 that frees itself when
++    // that request ends; a streamed unreadable tool call is an error event (no HTTP status reaches the client) that
++    // says "ask again"; an engine pause says to retry after it resumes.
++    "already has a request in flight",
++    "ask again",
++    "retry after it resumes",
+     "service.?unavailable",
+     "server.?error",
+     "internal.?error",

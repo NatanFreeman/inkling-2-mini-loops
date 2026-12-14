@@ -1,0 +1,115 @@
+diff --git a/vllm/sampling_params.py b/vllm/sampling_params.py
+--- a/vllm/sampling_params.py
++++ b/vllm/sampling_params.py
+@@ -62,6 +62,13 @@ def _verify_num_sequences(value: int, parameter_name: str) -> None:
+         )
+ 
+ 
++# What the model runners hold a request's lists in (their buffers are this wide), here so
++# that a request is checked against them as it is made (D48), without importing a runner.
++MAX_NUM_ALLOWED_TOKEN_IDS = 1024
++MAX_NUM_LOGIT_BIAS_TOKENS = 1024
++MAX_NUM_STOP_TOKEN_IDS = 128
++
++
+ def validate_thinking_token_budget(value: int | float | bool | None) -> int | None:
+     """Validate `thinking_token_budget`; return `None` if unset."""
+     if value is None:
+@@ -842,6 +849,32 @@ class SamplingParams(
+                     eos_ids.update(self.stop_token_ids)
+                     self.stop_token_ids = list(eos_ids)
+ 
++    def verify_engine_limits(self) -> None:
++        """What the model runner holds a request's lists in, checked as the request is
++        made (D48; the reference's patch 42): past them the runner raises as it adds
++        the request, and that ends the engine for every request it serves (measured:
++        one request of 2,000 logit-bias entries). A refusal here is the request's 400,
++        saying how many and never which."""
++        if self.logit_bias and len(self.logit_bias) > MAX_NUM_LOGIT_BIAS_TOKENS:
++            raise VLLMValidationError(
++                f"logit_bias holds {len(self.logit_bias)} tokens; at most "
++                f"{MAX_NUM_LOGIT_BIAS_TOKENS} are served",
++                parameter="logit_bias",
++            )
++        if self.allowed_token_ids and len(self.allowed_token_ids) > MAX_NUM_ALLOWED_TOKEN_IDS:
++            raise VLLMValidationError(
++                f"allowed_token_ids holds {len(self.allowed_token_ids)} ids; at most "
++                f"{MAX_NUM_ALLOWED_TOKEN_IDS} are served",
++                parameter="allowed_token_ids",
++            )
++        if self.min_tokens > 0 and len(self.all_stop_token_ids) > MAX_NUM_STOP_TOKEN_IDS:
++            raise VLLMValidationError(
++                f"with min_tokens, at most {MAX_NUM_STOP_TOKEN_IDS} stop token ids are "
++                f"served, the model's own end tokens among them; this request has "
++                f"{len(self.all_stop_token_ids)}",
++                parameter="stop_token_ids",
++            )
++
+     def update_from_tokenizer(self, tokenizer: TokenizerLike) -> None:
+         if not self.bad_words:
+             return
+diff --git a/vllm/v1/engine/input_processor.py b/vllm/v1/engine/input_processor.py
+--- a/vllm/v1/engine/input_processor.py
++++ b/vllm/v1/engine/input_processor.py
+@@ -572,6 +572,8 @@ class InputProcessor:
+             )
+             if self.tokenizer is not None:
+                 sampling_params.update_from_tokenizer(self.tokenizer)
++            # The runner's limits, checked before the engine is asked (D48).
++            sampling_params.verify_engine_limits()
+             if sampling_params.trace_decode_token_ids:
+                 self._normalize_trace_replay_params(sampling_params, prompt_len)
+         else:
+diff --git a/vllm/v1/structured_output/grammar_work.py b/vllm/v1/structured_output/grammar_work.py
+--- a/vllm/v1/structured_output/grammar_work.py
++++ b/vllm/v1/structured_output/grammar_work.py
+@@ -196,10 +196,10 @@ def run(xgr, compilers, steps, on_phase=None) -> dict:
+             return {"ok": False, "heavy": True}
+         except Exception as error:
+             words = str(error)
+-            if step[0] == "compile" or any(w in words for w in SHORTAGE_WORDS):
+-                # Every read of the grammar succeeded: a compilation that fails is the server's want (memory,
+-                # threads), never a verdict on the request (a retryable 503).
++            if any(w in words for w in SHORTAGE_WORDS):
++                # The server's want (memory, threads), at any step: never a verdict on the request (a retryable 503).
+                 return {"ok": False, "heavy": True}
++            # What xgrammar refuses of the grammar, reading or compiling, is the request's (ref patch 93).
+             return {"ok": False, "at": at, "error": words}
+     return told
+ 
+diff --git a/vllm/v1/worker/cpu/logits_processors.py b/vllm/v1/worker/cpu/logits_processors.py
+--- a/vllm/v1/worker/cpu/logits_processors.py
++++ b/vllm/v1/worker/cpu/logits_processors.py
+@@ -18,9 +18,11 @@ if TYPE_CHECKING:
+     from vllm.config import VllmConfig
+     from vllm.v1.worker.cpu.states import CPURequestState
+ 
+-MAX_NUM_ALLOWED_TOKEN_IDS = 1024
+-MAX_NUM_LOGIT_BIAS_TOKENS = 1024
+-MAX_NUM_STOP_TOKEN_IDS = 128
++from vllm.sampling_params import (  # noqa: E402  (the one definition, D48)
++    MAX_NUM_ALLOWED_TOKEN_IDS,
++    MAX_NUM_LOGIT_BIAS_TOKENS,
++    MAX_NUM_STOP_TOKEN_IDS,
++)
+ 
+ 
+ @dataclass(frozen=True, slots=True)
+diff --git a/vllm/v1/worker/gpu/sample/logit_bias.py b/vllm/v1/worker/gpu/sample/logit_bias.py
+--- a/vllm/v1/worker/gpu/sample/logit_bias.py
++++ b/vllm/v1/worker/gpu/sample/logit_bias.py
+@@ -17,9 +17,11 @@ from vllm.v1.worker.gpu.sample.logits_processor.interface import (
+ if TYPE_CHECKING:
+     from vllm.config import VllmConfig
+ 
+-MAX_NUM_ALLOWED_TOKEN_IDS = 1024
+-MAX_NUM_LOGIT_BIAS_TOKENS = 1024
+-MAX_NUM_STOP_TOKEN_IDS = 128
++from vllm.sampling_params import (  # noqa: E402  (the one definition, D48)
++    MAX_NUM_ALLOWED_TOKEN_IDS,
++    MAX_NUM_LOGIT_BIAS_TOKENS,
++    MAX_NUM_STOP_TOKEN_IDS,
++)
+ 
+ 
+ class LogitBiasState(LogitsProcessor):

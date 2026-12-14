@@ -1,0 +1,184 @@
+diff --git a/vllm/entrypoints/anthropic/serving.py b/vllm/entrypoints/anthropic/serving.py
+--- a/vllm/entrypoints/anthropic/serving.py
++++ b/vllm/entrypoints/anthropic/serving.py
+@@ -521,8 +521,11 @@ class AnthropicServingMessages(OpenAIServingChat):
+                 if text:
+                     system_parts.append(text)
+ 
+-        if system_parts:
+-            openai_messages.append({"role": "system", "content": "".join(system_parts)})
++        # Each block a system message of its own, as Thinking Machines' own reader
++        # makes them (tml_renderers MessageList.from_anthropic_messages, D47);
++        # upstream joined them with no separator.
++        for part in system_parts:
++            openai_messages.append({"role": "system", "content": part})
+ 
+     @classmethod
+     def _extract_system_text(cls, msg) -> str | None:
+@@ -676,60 +679,48 @@ class AnthropicServingMessages(OpenAIServingChat):
+     def _convert_user_tool_result(
+         cls, block, openai_messages: list[dict[str, Any]]
+     ) -> None:
+-        """Convert user tool_result with text and image support."""
+-        tool_text = ""
+-        tool_image_urls: list[str] = []
+-        tool_reference: list[dict[str, Any]] = []
+-
++        """A tool_result as Thinking Machines' own reader makes it (D47;
++        tml_renderers MessageList.from_anthropic_messages): one tool message whose
++        parts are the result's text blocks, images and tool references in the
++        order sent, each text block a part of its own (the renderer writes each as
++        a tool message), its text a tool error where the result is one
++        (``is_error``). Upstream joined the text with newlines, moved the images to
++        a user turn after it and dropped ``is_error``."""
++        text_type = "tool_error" if getattr(block, "is_error", None) else "text"
++        parts: list[dict[str, Any]] = []
+         if isinstance(block.content, str):
+-            tool_text = block.content
++            if block.content or text_type == "tool_error":
++                parts.append({"type": text_type, "text": block.content})
+         elif isinstance(block.content, list):
+-            text_parts: list[str] = []
+             for item in block.content:
+                 if not isinstance(item, dict):
+                     continue
+                 item_type = item.get("type")
+                 if item_type == "text":
+-                    text_parts.append(item.get("text", ""))
++                    parts.append({"type": text_type, "text": item.get("text", "")})
+                 elif item_type == "image":
+-                    source = item.get("source", {})
+-                    url = cls._convert_image_source_to_url(source)
++                    url = cls._convert_image_source_to_url(item.get("source", {}))
+                     if url:
+-                        tool_image_urls.append(url)
++                        parts.append({"type": "image_url", "image_url": {"url": url}})
+                 elif item_type == "tool_reference":
+                     ref_name = item.get("tool_name") or item.get("name")
+                     if ref_name:
+-                        tool_reference.append(
+-                            {"type": "tool_reference", "name": ref_name}
+-                        )
+-            tool_text = "\n".join(text_parts)
+-
+-        tool_content: str | list[dict[str, Any]] = tool_text or ""
+-        if tool_reference:
+-            # One tool message per tool_result. Chat templates that expand
+-            # tool references check the first content part.
+-            tool_content = tool_reference
+-            if tool_text:
+-                tool_content.append({"type": "text", "text": tool_text})
++                        parts.append({"type": "tool_reference", "name": ref_name})
++        content: str | list[dict[str, Any]]
++        if not parts:
++            content = ""
++        elif len(parts) == 1 and parts[0]["type"] == "text":
++            content = parts[0]["text"]
++        else:
++            content = parts
+         openai_messages.append(
+             {
+                 "role": "tool",
+                 "tool_call_id": block.tool_use_id or "",
+-                "content": tool_content,
++                "content": content,
+             }
+         )
+ 
+-        if tool_image_urls:
+-            openai_messages.append(
+-                {
+-                    "role": "user",
+-                    "content": [  # type: ignore[dict-item]
+-                        {"type": "image_url", "image_url": {"url": img}}
+-                        for img in tool_image_urls
+-                    ],
+-                }
+-            )
+-
+     @classmethod
+     def _build_base_request(
+         cls,
+diff --git a/vllm/exceptions.py b/vllm/exceptions.py
+--- a/vllm/exceptions.py
++++ b/vllm/exceptions.py
+@@ -65,7 +65,10 @@ class VLLMValidationError(VLLMClientError):
+         extras = []
+         if self.parameter is not None:
+             extras.append(f"parameter={self.parameter}")
+-        if self.value is not None:
++        # A value is repeated only where it is a number (a count, a limit): text, a
++        # list or a mapping may be what the caller wrote, and no answer repeats
++        # that (D39).
++        if type(self.value) in (int, float):
+             extras.append(f"value={self.value}")
+         return f"{base} ({', '.join(extras)})" if extras else base
+ 
+@@ -141,7 +144,10 @@ class VLLMUnprocessableEntityError(VLLMClientError):
+         extras = []
+         if self.parameter is not None:
+             extras.append(f"parameter={self.parameter}")
+-        if self.value is not None:
++        # A value is repeated only where it is a number (a count, a limit): text, a
++        # list or a mapping may be what the caller wrote, and no answer repeats
++        # that (D39).
++        if type(self.value) in (int, float):
+             extras.append(f"value={self.value}")
+         return f"{base} ({', '.join(extras)})" if extras else base
+ 
+diff --git a/vllm/renderers/chat_utils/chat_message.py b/vllm/renderers/chat_utils/chat_message.py
+--- a/vllm/renderers/chat_utils/chat_message.py
++++ b/vllm/renderers/chat_utils/chat_message.py
+@@ -101,6 +101,7 @@ MM_PARSER_MAP: dict[
+     Callable[[ChatCompletionContentPartParam], ContentPart],
+ ] = {
+     "text": lambda part: _TextParser(part).get("text", None),
++    "tool_error": lambda part: _TextParser(part).get("text", None),
+     "thinking": lambda part: _ThinkParser(part).get("thinking", None),
+     "input_text": lambda part: _TextParser(part).get("text", None),
+     "output_text": lambda part: _TextParser(part).get("text", None),
+@@ -340,7 +341,7 @@ PART_TYPES_TO_SKIP_NONE_CONTENT = (
+ 
+ # Content part types parsed as text rather than multimodal data.
+ TEXT_PART_TYPES = frozenset(
+-    {"text", "input_text", "output_text", "refusal", "thinking"}
++    {"text", "input_text", "output_text", "refusal", "thinking", "tool_error"}
+ )
+ # Content part types that carry no multimodal data.
+ _TEXT_CONTENT_PART_TYPES = TEXT_PART_TYPES | {"tool_reference"}
+@@ -547,11 +548,11 @@ def parse_chat_message_content_part(
+         return cast(str, content)
+     else:
+         supported = sorted(MM_PARSER_MAP.keys() | set(PART_TYPES_TO_SKIP_NONE_CONTENT))
++        # The part's type is the caller's text: never repeated (D39).
+         raise VLLMValidationError(
+-            f"Unsupported chat content part type: {part_type!r}. "
++            "A content part's type is not one this server reads. "
+             f"Supported types: {', '.join(supported)}.",
+             parameter="type",
+-            value=part_type,
+         )
+ 
+     if wrap_dicts:
+diff --git a/vllm/renderers/chat_utils/types.py b/vllm/renderers/chat_utils/types.py
+--- a/vllm/renderers/chat_utils/types.py
++++ b/vllm/renderers/chat_utils/types.py
+@@ -261,8 +261,17 @@ class CustomChatCompletionContentToolReferenceParam(TypedDict, total=False):
+     """The content type."""
+ 
+ 
++class CustomChatCompletionContentToolErrorParam(TypedDict, total=False):
++    """A tool result's text that reports an error (Anthropic's ``is_error``), which
++    Thinking Machines' format writes as a tool error, not as text (D47)."""
++
++    text: Required[str]
++    type: Required[Literal["tool_error"]]
++
++
+ ChatCompletionContentPartParam: TypeAlias = (
+-    OpenAIChatCompletionContentPartParam
++    CustomChatCompletionContentToolErrorParam
++    | OpenAIChatCompletionContentPartParam
+     | ChatCompletionContentPartAudioParam
+     | ChatCompletionContentPartInputAudioParam
+     | ChatCompletionContentPartVideoParam

@@ -1,0 +1,64 @@
+diff --git a/vllm/entrypoints/launchers/app.py b/vllm/entrypoints/launchers/app.py
+--- a/vllm/entrypoints/launchers/app.py
++++ b/vllm/entrypoints/launchers/app.py
+@@ -8,7 +8,6 @@ from fastapi import FastAPI
+ from vllm.config import ModelConfig
+ from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
+ from vllm.entrypoints.serve.middleware.register import init_entrypoints_middleware
+-from vllm.entrypoints.serve.sagemaker.api_router import sagemaker_standards_bootstrap
+ from vllm.plugins.endpoint_plugins.interface import attach_endpoint_plugins
+ from vllm.tasks import FALLBACK_SUPPORTED_TASKS, SupportedTask
+ 
+@@ -16,6 +15,41 @@ from .api_server.routers import register_api_routers
+ from .utils.server_utils import lifespan
+ 
+ 
++# The routes this server serves (D40; the reference's patches 05 and 51). Every
++# generation route requires kv_scope; routes that generate without a line of
++# work (batch chat, generative scoring, the SageMaker dispatcher), change the
++# deployment (elastic EP scaling), or serve another model family's API are not
++# mounted, nor the interactive docs pages.
++SERVED_ROUTES = frozenset(
++    {
++        "/health",
++        "/ping",
++        "/load",
++        "/load_balancer/stats",
++        "/v1/load_balancer/stats",
++        "/version",
++        "/metrics",
++        "/v1/models",
++        "/tokenize",
++        "/detokenize",
++        "/v1/chat/completions",
++        "/v1/completions",
++        "/v1/responses",
++        "/v1/responses/{response_id}",
++        "/v1/responses/{response_id}/cancel",
++        "/v1/messages",
++        "/v1/messages/count_tokens",
++    }
++)
++
++
++def _keep_served_routes(app: FastAPI) -> None:
++    app.router.routes[:] = [
++        r for r in app.router.routes if getattr(r, "path", None) in SERVED_ROUTES
++    ]
++    app.openapi_schema = None
++
++
+ def build_app(
+     args: Namespace,
+     supported_tasks: tuple["SupportedTask", ...] | None = None,
+@@ -58,5 +92,9 @@ def build_app(
+     from vllm.entrypoints.serve.utils.request_bounds import RequestBodyBounds
+ 
+     app.add_middleware(RequestBodyBounds)
+-    app = sagemaker_standards_bootstrap(app)
++    # The routes are chosen last, after everything that can add one. The
++    # SageMaker package's bootstrap (upstream's last step, which mounts its own
++    # /invocations dispatcher and loads middleware from the environment) is not
++    # run: this server speaks no SageMaker contract (D40).
++    _keep_served_routes(app)
+     return app

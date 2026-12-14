@@ -1,0 +1,186 @@
+diff --git a/vllm/entrypoints/kv_scope.py b/vllm/entrypoints/kv_scope.py
+--- a/vllm/entrypoints/kv_scope.py
++++ b/vllm/entrypoints/kv_scope.py
+@@ -29,6 +29,7 @@ from http import HTTPStatus
+ from typing import Any
+ 
+ from vllm.exceptions import GracefulHTTPError, VLLMValidationError
++from vllm.v1.core.cache_salt import private_salt
+ 
+ KV_SCOPE_DESCRIPTION = (
+     "Required agent ID: one per line of work. The same ID for every request that continues a conversation, a new "
+@@ -70,9 +71,10 @@ def check_kv_scope(scope: Any) -> str:
+ 
+ 
+ def line_of_work(cache_salt: str | None, scope: str) -> str:
+-    """The engine's identity of a line of work: the SHA-256 of its salt and its kv_scope."""
++    """The engine's identity of a line of work: the SHA-256 of its salt's private part and its kv_scope (a boundary
++    on the salt, vllm/v1/core/cache_salt.py, names the public prefix, never another person)."""
+     digest = hashlib.sha256()
+-    for part in (cache_salt or "", scope):
++    for part in (private_salt(cache_salt), scope):
+         data = part.encode("utf-8", "surrogatepass")
+         digest.update(len(data).to_bytes(8, "little"))
+         digest.update(data)
+diff --git a/vllm/v1/core/cache_salt.py b/vllm/v1/core/cache_salt.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/v1/core/cache_salt.py
+@@ -0,0 +1,61 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""A ``cache_salt``: what part of it is a person's, and the one public prefix this server shares (D62, D83 item 1).
++
++A ``cache_salt`` is the key of a person's private cache: every block a request computes is found again only by a
++request that carries the same one. Only one case ever shares a block between two salts: the public text the
++deployment owns, which a salt may carry a boundary for (``<salt>.<count>.<digest>``: the salt is 64 lowercase hex
++digits, the count is how many leading prompt tokens are that text, the digest is the first 32 hex digits of the
++SHA-256 of those tokens, each written as four bytes, least significant first).
++
++A boundary only names a prefix. This server shares a prefix only where the count and the digest are the pair this
++release published (``PUBLIC_PREFIX``, the image's own data file) **and** the request's own first tokens are the ones
++the digest names; any other boundary, or one that does not match, is no boundary at all, and the whole string is the
++salt from the first token. So two callers cannot make personal text public by agreeing to call it so.
++
++This module imports nothing of vLLM: the API server (which keys its lines of work by the salt's private part) and the
++engine (which hashes blocks by it) both read it.
++"""
++
++import re
++
++# ``<salt>.<count>.<digest>`` (see the module's text). Any other string is a plain salt, an opaque value.
++SHARED_PREFIX_SALT = re.compile(r"([0-9a-f]{64})\.([1-9][0-9]{0,8})\.([0-9a-f]{32})")
++
++# The release's public prefix as the image carries it: one line, ``inkling-public-prefix 1 <count> <digest>``, next to
++# the model's files: the count and digest of Inkling's tokens of the text EDK's agent's requests begin with. A server
++# with no such file shares nothing.
++PUBLIC_PREFIX_FILE = "/opt/inkling/model/PUBLIC_PREFIX"
++_PUBLIC_PREFIX_LINE = re.compile(r"inkling-public-prefix 1 ([1-9][0-9]{0,8}) ([0-9a-f]{32})\n")
++
++
++def read_public_prefix(path: str) -> tuple[int, str] | None:
++    """The (count, digest) the file holds, None where there is no file, a ValueError where it is not the one line."""
++    try:
++        with open(path, encoding="ascii") as handle:
++            text = handle.read(256)
++    except FileNotFoundError:
++        return None
++    except (OSError, UnicodeDecodeError) as exc:
++        raise ValueError(
++            f"{path} could not be read as the release's public prefix: {exc}"
++        ) from None
++    found = _PUBLIC_PREFIX_LINE.fullmatch(text)
++    if found is None:
++        raise ValueError(
++            f"{path} is not the release's public prefix: it must be the one line "
++            "'inkling-public-prefix 1 <count> <32 lowercase hex digits>'"
++        )
++    return int(found[1]), found[2]
++
++
++PUBLIC_PREFIX = read_public_prefix(PUBLIC_PREFIX_FILE)
++
++
++def private_salt(cache_salt: str | None) -> str:
++    """The part of a ``cache_salt`` that is the person's: the 64 hex digits of a boundary form, any other salt whole
++    (an opaque value, a dot in it included), and the empty string for none."""
++    if not cache_salt:
++        return ""
++    found = SHARED_PREFIX_SALT.fullmatch(cache_salt)
++    return found[1] if found is not None else cache_salt
+diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -6,6 +6,8 @@ import copy
+ import hashlib
+ import math
+ import os
++import secrets
++import struct
+ import weakref
+ from collections.abc import Callable, Iterable, Iterator, Sequence
+ from dataclasses import dataclass, field
+@@ -25,6 +27,7 @@ from vllm.config import VllmConfig
+ from vllm.logger import init_logger
+ from vllm.multimodal.utils import get_mm_features_in_window
+ from vllm.utils.hashing import xxhash, xxhash_cbor
++from vllm.v1.core import cache_salt as _cache_salt
+ from vllm.v1.kv_cache_interface import (
+     KVCacheConfig,
+     KVCacheGroup,
+@@ -674,6 +677,62 @@ def _gen_prompt_embeds_extra_hash_keys(
+     return [("prompt_embeds", embeds_hash)]
+ 
+ 
++# A cache_salt may carry a boundary: ``<salt>.<count>.<digest>`` (vllm/v1/core/cache_salt.py). Where the pair is the
++# one this release published (PUBLIC_PREFIX) and the request's own first ``count`` tokens are the ones the digest names,
++# the salt applies from the hash block that holds token ``count``: the blocks before it hash with no salt, so they are
++# one cache for every salt, and every block from there on chains on a block the salt is in, so it is the salt's alone.
++# Anywhere else (another pair, a prompt shorter than the count, other tokens, a token that is no four-byte number) the
++# whole string is the salt from the first token, as upstream's: no request is ever shared a block its own tokens did not
++# name, and no pair a caller makes up shares anything (D62, D83 item 1).
++_SHARED_PREFIX_SALT = _cache_salt.SHARED_PREFIX_SALT
++# The release's public prefix, (count, digest), or None where this image has none: nothing is then shared at all.
++PUBLIC_PREFIX = _cache_salt.PUBLIC_PREFIX
++
++
++def shared_prefix_digest(token_ids: Sequence[int], count: int) -> str:
++    """The digest a cache_salt names its shared prefix by (see _SHARED_PREFIX_SALT)."""
++    return hashlib.sha256(struct.pack(f"<{count}I", *token_ids[:count])).hexdigest()[
++        :32
++    ]
++
++
++def cache_salt_from(request: "Request") -> tuple[str, int]:
++    """The salt a request's block hashes carry and the first token it applies from.
++
++    A plain salt: (the salt, 0), the first block carries it and every later block
++    chains on it, as upstream's. One carrying the release's boundary whose tokens
++    the prompt starts with: (the salt part, the count). None or an empty one: a
++    salt of its own that nothing else has, so a request that reaches the engine
++    unsalted neither finds nor leaves anything for another (the API server gives
++    every generation request one; this covers every other path). Decided once.
++    """
++    decided = getattr(request, "_cache_salt_from", None)
++    if decided is not None:
++        return decided
++    salt = request.cache_salt
++    if not salt:
++        decided = ("unsalted-" + secrets.token_hex(16), 0)
++    else:
++        decided = (salt, 0)
++        shared = _SHARED_PREFIX_SALT.fullmatch(salt)
++        token_ids = request.prompt_token_ids
++        if (
++            shared is not None
++            and token_ids is not None
++            and PUBLIC_PREFIX == (int(shared[2]), shared[3])
++            and int(shared[2]) <= len(token_ids)
++        ):
++            count = int(shared[2])
++            try:
++                named = shared_prefix_digest(token_ids, count) == shared[3]
++            except struct.error:
++                named = False
++            if named:
++                decided = (shared[1], count)
++    request._cache_salt_from = decided
++    return decided
++
++
+ def generate_block_hash_extra_keys(
+     request: Request, start_token_idx: int, end_token_idx: int, start_mm_idx: int
+ ) -> tuple[tuple[Any, ...] | None, int]:
+@@ -696,10 +755,9 @@ def generate_block_hash_extra_keys(
+         request, start_token_idx, end_token_idx, start_mm_idx
+     )
+     lora_extra_keys = _gen_lora_extra_hash_keys(request)
++    salt, salt_from = cache_salt_from(request)
+     cache_salt_keys: list[tuple[str, str]] = (
+-        [("cache_salt", request.cache_salt)]
+-        if (start_token_idx == 0 and request.cache_salt)
+-        else []
++        [("cache_salt", salt)] if start_token_idx <= salt_from < end_token_idx else []
+     )
+     prompt_embeds_keys = _gen_prompt_embeds_extra_hash_keys(
+         request, start_token_idx, end_token_idx

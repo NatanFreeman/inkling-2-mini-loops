@@ -1,0 +1,255 @@
+# inkling-unicode-escapes
+diff --git a/vllm/models/inkling2/processing.py b/vllm/models/inkling2/processing.py
+--- a/vllm/models/inkling2/processing.py
++++ b/vllm/models/inkling2/processing.py
+@@ -9,7 +9,6 @@ replaces it with `<|content_image|>` followed by `rows * cols` copies of
+ 
+ from __future__ import annotations
+ 
+-import io
+ import math
+ from collections.abc import Mapping, Sequence
+ from functools import cached_property
+@@ -22,6 +21,7 @@ from transformers.feature_extraction_utils import BatchFeature
+ 
+ from vllm.config.multimodal import MultiModalDummyOptions
+ from vllm.inputs import MultiModalDataDict
++from vllm.multimodal.image import load_picture, open_picture
+ from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
+ from vllm.multimodal.media import MediaWithBytes
+ from vllm.multimodal.parse import (
+@@ -78,12 +78,9 @@ def decode_image(image: ImageInput) -> np.ndarray:
+     if isinstance(image, MediaWithBytes):
+         image = image.original_bytes
+     if isinstance(image, (bytes, bytearray, memoryview)):
+-        data = bytes(image)
+-        if data.startswith(b"\xff\xd8") and not data.endswith(b"\xff\xd9"):
+-            data += b"\xff\xd9"
+-        with Image.open(io.BytesIO(data)) as pil:
+-            pil.load()
+-            return _pil_to_rgb(pil)
++        # The request's loader read these bytes by the same rules (D49).
++        with open_picture(bytes(image)) as pil:
++            return _pil_to_rgb(load_picture(pil))
+     if isinstance(image, np.ndarray):
+         image = Image.fromarray(image)
+     return _pil_to_rgb(image)
+diff --git a/vllm/multimodal/image.py b/vllm/multimodal/image.py
+--- a/vllm/multimodal/image.py
++++ b/vllm/multimodal/image.py
+@@ -2,9 +2,11 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import contextlib
++import io
+ import struct
+ from typing import Any
+ 
++import numpy as np
+ import torch
+ from PIL import Image, ImageOps
+ 
+@@ -20,54 +22,35 @@ else:
+ 
+ logger = init_logger(__name__)
+ 
+-# Formats accepted by Image.open for untrusted multimodal media.
+-#
+-# Audited against Pillow's registered open plugins (python -m PIL / Image.OPEN):
+-# Allowed: native still-image / raster readers that decode in-process.
+-# Denied:
+-#   EPS \u{2014} may invoke Ghostscript on untrusted PostScript
+-#   ICNS \u{2014} the decoder does not expose reliable dimensions before loading
+-#   WMF \u{2014} Windows GDI / stub-handler path
+-#   BUFR / GRIB / HDF5 \u{2014} stub drivers requiring external handlers
+-#   MPEG \u{2014} identify-only; not a decodable still image
+-ALLOWED_IMAGE_FORMATS: tuple[str, ...] = (
+-    "AVIF",
+-    "BLP",
+-    "BMP",
+-    "CUR",
+-    "DCX",
+-    "DDS",
+-    "DIB",
+-    "FITS",
+-    "FLI",
+-    "FTEX",
+-    "GBR",
+-    "GIF",
+-    "ICO",
+-    "IM",
+-    "IMT",
+-    "IPTC",
+-    "JPEG",
+-    "JPEG2000",
+-    "MCIDAS",
+-    "MSP",
+-    "PCD",
+-    "PCX",
+-    "PIXAR",
+-    "PNG",
+-    "PPM",
+-    "PSD",
+-    "QOI",
+-    "SGI",
+-    "SPIDER",
+-    "SUN",
+-    "TGA",
+-    "TIFF",
+-    "WEBP",
+-    "XBM",
+-    "XPM",
+-    "XVTHUMB",
++# The formats Thinking Machines' own renderer reads (`tml_renderers` 0.5.0, measured: D49): PNG, JPEG (an MPO
++# file is a JPEG), WebP, GIF and BMP. Every other format it refuses ("The image format Tiff is not supported"), so
++# the model never saw a picture that came as one. Each of these five is decoded by Pillow in-process.
++ALLOWED_IMAGE_FORMATS: tuple[str, ...] = ("BMP", "GIF", "JPEG", "PNG", "WEBP")
++PICTURE_FORMAT_WORDS = "PNG, JPEG, WebP, GIF or BMP"
++UNREADABLE_PICTURE = (
++    f"An image could not be read as {PICTURE_FORMAT_WORDS}: send it again as a complete file in one of those formats."
+ )
++# What Pillow names a 16-bit greyscale picture's mode.
++_SIXTEEN_BIT_GREY = ("I;16", "I;16B", "I;16L", "I;16N")
++# Pillow's decoders raise these for a picture that is damaged, cut short or not a picture at all.
++PICTURE_ERRORS = (
++    OSError,
++    Image.UnidentifiedImageError,
++    SyntaxError,
++    RuntimeError,
++    ValueError,
++    EOFError,
++    IndexError,
++    struct.error,
++    Image.DecompressionBombError,
++)
++
++
++def unreadable_picture() -> Exception:
++    """The refusal of a picture that cannot be read, in this server's words: nothing of the decoder's (D49)."""
++    from vllm.exceptions import VLLMValidationError
++
++    return VLLMValidationError(UNREADABLE_PICTURE, parameter="image")
+ 
+ 
+ def open_image(fp: Any) -> Image.Image:
+@@ -75,6 +58,38 @@ def open_image(fp: Any) -> Image.Image:
+     return Image.open(fp, formats=ALLOWED_IMAGE_FORMATS)
+ 
+ 
++def open_picture(data: bytes) -> Image.Image:
++    """A request's picture opened (its header read, nothing decoded) as Inkling's decoder reads it: in one of the
++    five formats, a JPEG without its end marker given one (Inkling2's own rule, from vLLM main: such a JPEG is read,
++    as TML's renderer reads it). Raises the server's refusal (D49)."""
++    if data.startswith(b"\xff\xd8") and not data.endswith(b"\xff\xd9"):
++        data += b"\xff\xd9"
++    try:
++        return open_image(io.BytesIO(data))
++    except PICTURE_ERRORS:
++        raise unreadable_picture() from None
++
++
++def load_picture(image: Image.Image) -> Image.Image:
++    """Decode an opened picture's pixels; never turned by its EXIF orientation (TML's renderer reads a JPEG whose tag
++    says "turn 90 degrees" at its stored width and height). A 16-bit greyscale picture is made 8-bit by each value's
++    high byte, as Pillow reads 16-bit colour (Pillow's own conversion of 16-bit grey clips at 255: 99.5% of a
++    picture's values white). Raises the server's refusal (D49)."""
++    try:
++        image.load()
++        if image.mode not in _SIXTEEN_BIT_GREY:
++            return image
++        values = np.asarray(image)
++        grey = Image.fromarray((values >> 8).astype(np.uint8), "L")
++        clear = image.info.get("transparency")
++        if isinstance(clear, int):
++            alpha = Image.fromarray(np.where(values == clear, 0, 255).astype(np.uint8), "L")
++            return Image.merge("LA", (grey, alpha))
++        return grey
++    except PICTURE_ERRORS:
++        raise unreadable_picture() from None
++
++
+ def rescale_image_size(
+     image: Image.Image, size_factor: float, transpose: int = -1
+ ) -> Image.Image:
+diff --git a/vllm/multimodal/media/image.py b/vllm/multimodal/media/image.py
+--- a/vllm/multimodal/media/image.py
++++ b/vllm/multimodal/media/image.py
+@@ -21,11 +21,11 @@ from vllm.utils.sparse_utils import (
+ )
+ 
+ from ..image import (
+-    can_decode_with_torchcodec,
++    PICTURE_ERRORS,
+     convert_image_mode,
+-    decode_image_torchcodec,
+-    normalize_image,
+-    open_image,
++    load_picture,
++    open_picture,
++    unreadable_picture,
+ )
+ from .base import MediaDecodedBudget, MediaIO, MediaWithBytes
+ 
+@@ -119,44 +119,26 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
+             "rgba_background_color": self.rgba_background_color,
+         }
+ 
+-    def load_bytes(self, data: bytes) -> MediaWithBytes[Image.Image | torch.Tensor]:
++    def load_bytes(self, data: bytes) -> MediaWithBytes[Image.Image]:
++        # Read by the rules Inkling's processor decodes the same bytes by (D49): the five formats, a JPEG without
++        # its end marker read, no EXIF turn, 16-bit grey by its high byte; refused in this server's words.
++        image = open_picture(data)
++        w, h = image.size
++        max_pixels = envs.VLLM_MAX_IMAGE_PIXELS
++        if max_pixels > 0 and w * h > max_pixels:
++            from vllm.exceptions import VLLMValidationError
++
++            raise VLLMValidationError(
++                f"An image is over {max_pixels:,} pixels: send it smaller.",
++                parameter="image",
++            )
++        if self.decoded_budget is not None:
++            self.decoded_budget.charge(w * h * 4)
++        image = load_picture(image)
+         try:
+-            # Opening only parses the header, so the limits below are checked
+-            # before any pixel data is decoded.
+-            image = open_image(BytesIO(data))
+-            w, h = image.size
+-            max_pixels = envs.VLLM_MAX_IMAGE_PIXELS
+-            if max_pixels > 0 and w * h > max_pixels:
+-                raise ValueError(
+-                    f"Image dimensions {w}x{h} ({w * h} pixels) exceed "
+-                    f"the maximum of {max_pixels} pixels. Set "
+-                    f"VLLM_MAX_IMAGE_PIXELS to increase this limit."
+-                )
+-            if self.decoded_budget is not None:
+-                self.decoded_budget.charge(w * h * 4)
+-            if (
+-                self.image_backend == "torchcodec"
+-                and self.image_mode == "RGB"
+-                and can_decode_with_torchcodec(image, data)
+-                and (tensor := decode_image_torchcodec(data)) is not None
+-            ):
+-                io_config = self._io_config(image.mode != self.image_mode)
+-                return MediaWithBytes(tensor, data, io_config)
+-            image = normalize_image(image)
+-            image.load()
+             converted = self._convert_image_mode(image)
+-        # Pillow raises SyntaxError (not OSError) for broken PNG chunks and
+-        # RuntimeError for undecodable data, e.g. from the AVIF decoder.
+-        # RuntimeError also covers NotImplementedError (e.g. BLPFormatError)
+-        # and RecursionError, which here are caused by the input image too.
+-        except (
+-            OSError,
+-            Image.UnidentifiedImageError,
+-            SyntaxError,
+-            RuntimeError,
+-            Image.DecompressionBombError,
+-        ) as e:
+-            raise ValueError(f"Failed to load image: {e}") from e
++        except PICTURE_ERRORS:
++            raise unreadable_picture() from None
+ 
+         return MediaWithBytes(converted, data, self._io_config(converted is not image))
+ 

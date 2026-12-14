@@ -1,0 +1,801 @@
+diff --git a/vllm/entrypoints/openai/chat_completion/protocol.py b/vllm/entrypoints/openai/chat_completion/protocol.py
+--- a/vllm/entrypoints/openai/chat_completion/protocol.py
++++ b/vllm/entrypoints/openai/chat_completion/protocol.py
+@@ -22,6 +22,7 @@ from pydantic import (
+ 
+ import vllm.envs as envs
+ from vllm.entrypoints.kv_scope import KV_SCOPE_DESCRIPTION, new_cache_salt
++from vllm.entrypoints.resume import EdkResume
+ from vllm.config import ModelConfig
+ from vllm.entrypoints.generate.base.protocol import (
+     PRIORITY_MAX,
+@@ -551,6 +552,10 @@ class ChatCompletionRequest(OpenAIBaseModel):
+         ),
+     )
+ 
++    # Goes on with an answer that was cut (vllm.entrypoints.resume, D53): EDK's load
++    # balancer asks for it, with the ids of the answer so far, of a server of the
++    # build the answer began on. No client sends it.
++    edk_resume: EdkResume | None = None
+     kv_scope_kind: str | None = Field(
+         default=None,
+         description="What the line of work is: agent, subagent, fork or oneshot (the statistics name it so).",
+diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -2,11 +2,13 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ import asyncio
++import copy
+ import itertools
+ import time
+ from collections.abc import AsyncGenerator, AsyncIterator
+ from collections.abc import Sequence as GenericSequence
+ from http import HTTPStatus
++from types import SimpleNamespace
+ from typing import Any, Final, cast
+ 
+ from fastapi import Request
+@@ -61,6 +63,8 @@ from vllm.entrypoints.serve.utils.tool_calls_utils import (
+     resolve_finish_reason,
+ )
+ from vllm.exceptions import GenerationError
++from vllm.utils import random_uuid
++from vllm.v1.engine.detokenizer import IncrementalDetokenizer
+ from vllm.inputs import EngineInput, MultiModalPlaceholders
+ from vllm.logger import init_logger
+ from vllm.logprobs import Logprob
+@@ -75,6 +79,17 @@ from vllm.renderers.online_renderer import OnlineRenderer
+ from vllm.renderers.params import TokenizeParams
+ from vllm.sampling_params import BeamSearchParams, SamplingParams
+ from vllm.entrypoints.answer_stops import mark_answer_stops
++from vllm.entrypoints.resume import MEMBER as RESUME_MEMBER
++from vllm.entrypoints.resume import (
++    REFUSAL_TYPE,
++    Refused,
++    Resumed,
++    Sent,
++    member_text,
++    name_answer,
++    refusal,
++)
++from vllm.entrypoints.resume import check as check_resume
+ from vllm.tokenizers import TokenizerLike
+ from vllm.utils.collection_utils import as_list
+ from vllm.utils.gc_utils import untracked_list
+@@ -82,6 +97,9 @@ from vllm.utils.serial_utils import numpy2base64
+ 
+ logger = init_logger(__name__)
+ 
++# Answers read back before they go on (D53), at most two at a time: each is a thread's work.
++_REPLAYS = asyncio.Semaphore(2)
++
+ 
+ def _get_mm_token_counts(engine_input: EngineInput) -> dict[str, int]:
+     """Sum per-modality placeholder tokens from `mm_placeholders`.
+@@ -356,6 +374,7 @@ class OpenAIServingChat(GenerateBaseServing):
+         max_model_len = self.model_config.max_model_len
+         generators: list[AsyncGenerator[RequestOutput, None]] = []
+         mm_token_counts: dict[str, int] | None = None
++        resumed: Resumed | None = None
+         for i, engine_input in enumerate(engine_inputs):
+             prompt_token_ids = self._extract_prompt_components(engine_input).token_ids
+             mm_token_counts = _get_mm_token_counts(engine_input)
+@@ -390,6 +409,31 @@ class OpenAIServingChat(GenerateBaseServing):
+                 await self._admit_grammar(sampling_params)
+                 mark_answer_stops(sampling_params, request.stop_token_ids, tokenizer)
+ 
++            if request.edk_resume is not None:
++                # An answer that goes on after a cut: shown to be the one its
++                # client has before the engine is asked for the rest (D53).
++                try:
++                    resumed = await self._replay(
++                        request,
++                        sampling_params,
++                        prompt_token_ids,
++                        tokenizer,
++                        chat_template_kwargs,
++                        model_name,
++                    )
++                except Refused as refused:
++                    return self.create_error_response(
++                        str(refused),
++                        err_type=REFUSAL_TYPE,
++                        status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
++                        param=RESUME_MEMBER,
++                    )
++                # The engine holds the answer's tokens so far as output it
++                # already has. Its request id is its own, so a first try the
++                # engine still holds is never taken for it.
++                sampling_params.resumed_token_ids = resumed.ids
++                sub_request_id = f"{sub_request_id}-{random_uuid()[:8]}"
++
+             self._log_inputs(
+                 sub_request_id,
+                 engine_input,
+@@ -444,13 +488,14 @@ class OpenAIServingChat(GenerateBaseServing):
+             return self.chat_completion_stream_generator(
+                 request,
+                 result_generator,
+-                request_id,
++                request_id if resumed is None else resumed.id,
+                 model_name,
+                 conversation,
+                 tokenizer,
+                 request_metadata,
+                 chat_template_kwargs=chat_template_kwargs,
+                 mm_token_counts=mm_token_counts,
++                resumed=resumed,
+             )
+ 
+         return await self.chat_completion_full_generator(
+@@ -495,6 +540,191 @@ class OpenAIServingChat(GenerateBaseServing):
+         """
+         return message
+ 
++    async def _replay(
++        self,
++        request: ChatCompletionRequest,
++        sampling_params: SamplingParams,
++        prompt_token_ids: list[int] | None,
++        tokenizer: TokenizerLike,
++        chat_template_kwargs: dict[str, Any],
++        model_name: str,
++    ) -> Resumed:
++        """The answer `request.edk_resume` goes on with, shown to be the one its
++        client has (D53).
++
++        Everything that can be told before the frames are read back is checked
++        (`vllm.entrypoints.resume.check`), then the frames are read back from
++        the ids, in a thread (a long answer is thousands of frames, and the
++        event loop streams for everyone), two at a time at most. Raises
++        Refused where it is not the answer the client has."""
++        member = request.edk_resume
++        assert member is not None
++        if prompt_token_ids is None:
++            raise refusal("this server did not render the request to token ids")
++        try:
++            stop_params = copy.deepcopy(sampling_params)
++            stop_params.update_from_generation_config(
++                self.model_config.try_get_generation_config(),
++                self.renderer.get_eos_token_id(),
++            )
++            check_resume(
++                member,
++                request,
++                sampling_params,
++                stop_params,
++                prompt_token_ids,
++                self.model_config.get_vocab_size(),
++                self.model_config.max_model_len,
++            )
++            if member.steps[0] != 0:
++                raise refusal(
++                    "a chat answer's first frame says its role and holds no token ids"
++                )
++            if self.parser_cls is not None and not request.include_reasoning:
++                raise refusal(
++                    "the request leaves the reasoning out of its frames, and with "
++                    "it the token ids the answer was made of"
++                )
++            async with _REPLAYS:
++                return await asyncio.to_thread(
++                    self._replay_frames,
++                    request,
++                    sampling_params,
++                    prompt_token_ids,
++                    tokenizer,
++                    chat_template_kwargs,
++                    model_name,
++                )
++        except Refused:
++            raise
++        except Exception as error:
++            # Never a server error: the load balancer would take the server for
++            # failed, and what failed is only this answer's going on.
++            logger.error(
++                "Reading back the ids of an answer that was to go on failed: %s",
++                type(error).__name__,
++            )
++            raise refusal(
++                "this server could not read the ids back (its log says where)"
++            ) from None
++
++    def _replay_frames(
++        self,
++        request: ChatCompletionRequest,
++        sampling_params: SamplingParams,
++        prompt_token_ids: list[int],
++        tokenizer: TokenizerLike,
++        chat_template_kwargs: dict[str, Any],
++        model_name: str,
++    ) -> Resumed:
++        """Read the answer's ids back through the request's own detokenizer and
++        stream processor, a frame's ids at a time as the stream loop below reads
++        them, hashing what each frame says (the JSON text of its delta, as the
++        frame writes it). Refused where that is not what the client was given.
++        What it leaves is the processor as the first try's was after those
++        frames.
++
++        This is the stream loop's own reading of a step, repeated: a change to
++        either is a change to both."""
++        member = request.edk_resume
++        assert member is not None
++        parser: Parser | None = None
++        if self.parser_cls is not None:
++            parser = self._make_parser(request, tokenizer, chat_template_kwargs)
++            name_answer(parser, member.id)
++        processor = ChatStreamProcessor(
++            request,
++            parser,
++            enable_auto_tools=self.enable_auto_tools,
++            parser_cls=self.parser_cls,
++        )
++        detokenizer = IncrementalDetokenizer.from_new_request(
++            tokenizer,
++            cast(
++                Any,
++                SimpleNamespace(
++                    request_id=member.id,
++                    sampling_params=sampling_params,
++                    prompt_token_ids=prompt_token_ids,
++                    prompt_embeds=None,
++                ),
++            ),
++        )
++        sent = Sent()
++
++        def say(choice: ChatCompletionResponseStreamChoice) -> None:
++            frame = ChatCompletionStreamResponse(
++                id=member.id,
++                object="chat.completion.chunk",
++                created=member.created,
++                choices=[choice],
++                model=model_name,
++            )
++            sent.add(
++                member_text(
++                    frame.model_dump_json(exclude_unset=True),
++                    '"choices":[{"index":0,"delta":',
++                )
++            )
++
++        say(
++            ChatCompletionResponseStreamChoice(
++                index=0,
++                delta=DeltaMessage(role=self.get_chat_request_role(request), content=""),
++                logprobs=None,
++                finish_reason=None,
++            )
++        )
++        texts: list[str] = []
++        at = 0
++        try:
++            for count in member.steps[1:]:
++                ids = member.token_ids[at : at + count]
++                at += count
++                if detokenizer.update(list(ids), False) is not None:
++                    raise refusal(
++                        "a stop string is already in the text of the ids it was given"
++                    )
++                delta_text = detokenizer.get_next_output_text(False, True)
++                delta_message, _ = processor.step(
++                    delta_text, list(ids), None, prompt_token_ids
++                )
++                texts.append(delta_text)
++                # A step whose parser gave no delta still says its ids, in a
++                # frame with an empty delta.
++                if delta_message is None:
++                    delta_message = DeltaMessage()
++                say(
++                    ChatCompletionResponseStreamChoice(
++                        index=0,
++                        delta=delta_message,
++                        logprobs=None,
++                        finish_reason=None,
++                        token_ids=list(ids),
++                    )
++                )
++        except GenerationError:
++            raise refusal(
++                "reading its ids back ends in an error the first try did not meet"
++            ) from None
++        if sent.hexdigest() != member.sent_sha256:
++            raise refusal(
++                "what this server's reading of the ids says is not what was sent "
++                "to the client"
++            )
++        return Resumed(
++            id=member.id,
++            created=member.created,
++            ids=list(member.token_ids),
++            processor=processor,
++            text="".join(texts),
++            reasoning_tokens=(
++                parser.count_reasoning_tokens(tuple(member.token_ids))
++                if parser is not None
++                else 0
++            ),
++        )
++
+     async def chat_completion_stream_generator(
+         self,
+         request: ChatCompletionRequest,
+@@ -506,6 +736,7 @@ class OpenAIServingChat(GenerateBaseServing):
+         request_metadata: RequestResponseMetadata,
+         chat_template_kwargs: dict[str, Any] | None = None,
+         mm_token_counts: dict[str, int] | None = None,
++        resumed: Resumed | None = None,
+     ) -> AsyncGenerator[str, None]:
+         try:
+             async for chunk in self.chat_completion_stream_generator_raw(
+@@ -518,6 +749,7 @@ class OpenAIServingChat(GenerateBaseServing):
+                 request_metadata,
+                 chat_template_kwargs=chat_template_kwargs,
+                 mm_token_counts=mm_token_counts,
++                resumed=resumed,
+             ):
+                 if isinstance(chunk, ErrorResponse):
+                     data = chunk.model_dump_json()
+@@ -543,9 +775,12 @@ class OpenAIServingChat(GenerateBaseServing):
+         request_metadata: RequestResponseMetadata,
+         chat_template_kwargs: dict[str, Any] | None = None,
+         mm_token_counts: dict[str, int] | None = None,
++        resumed: Resumed | None = None,
+     ) -> AsyncGenerator[ChatCompletionStreamResponse | ErrorResponse, None]:
+         """Yield chat chunks or errors without serializing them into SSE frames."""
+-        created_time = int(time.time())
++        # An answer that goes on after a cut says the creation time of the
++        # answer it goes on with (D53).
++        created_time = int(time.time()) if resumed is None else resumed.created
+         chunk_object_type: Final = "chat.completion.chunk"
+         first_iteration = True
+ 
+@@ -594,6 +829,23 @@ class OpenAIServingChat(GenerateBaseServing):
+             yield self.create_error_response(e)
+             return
+ 
++        if resumed is not None:
++            # An answer that goes on has what the first try's loop would have
++            # left after its frames: its processor (the parser's state, the
++            # token count, whether a call went), its ids, its reasoning and its
++            # text; the stream goes on from there.
++            processors = [resumed.processor]
++            generated_token_ids[0].extend(resumed.ids)
++            previous_reasoning_tokens[0] = resumed.reasoning_tokens
++            previous_texts[0] = resumed.text
++        for choice_index, processor in enumerate(processors):
++            # A streamed call's id is made of the answer's id and its place, so
++            # a server that goes on with the answer says the ids this one says.
++            name_answer(
++                processor.parser,
++                request_id if choice_index == 0 else f"{request_id}:{choice_index}",
++            )
++
+         stream_options = request.stream_options
+         include_usage, include_continuous_usage = should_include_usage(
+             stream_options, self.enable_force_include_usage
+@@ -622,8 +874,8 @@ class OpenAIServingChat(GenerateBaseServing):
+                     prompt_text = res.prompt if request.return_prompt_text else None
+ 
+                     # NOTE num_choices defaults to 1 so this usually executes
+-                    # once per request
+-                    for i in range(num_choices):
++                    # once per request. An answer that goes on has said its role.
++                    for i in range(num_choices if resumed is None else 0):
+                         choice_data = ChatCompletionResponseStreamChoice(
+                             index=i,
+                             delta=DeltaMessage(
+@@ -733,7 +985,7 @@ class OpenAIServingChat(GenerateBaseServing):
+                     if (
+                         not delta_text
+                         and not output.token_ids
+-                        and not processor.num_output_tokens
++                        and (not processor.num_output_tokens or resumed is not None)
+                         and output.finish_reason is None
+                     ):
+                         # Chunked prefill case, don't return empty chunks
+diff --git a/vllm/entrypoints/resume.py b/vllm/entrypoints/resume.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/entrypoints/resume.py
+@@ -0,0 +1,242 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Going on with an answer that was cut, exactly (D53; the reference's patches 41 and 82).
++
++EDK's load balancer streams an answer from one server and keeps what its client has been given: the ids of the tokens,
++frame by frame, and a hash of what the frames said. Where that server stops after some of the answer went, the balancer
++asks a server of the same build to go on, with the request it sent first and one member more, ``edk_resume``:
++
++    release         the build the answer began on (this server's own, ``INKLING_BUILD``, the statistics' ``server.bundle``)
++    prompt_sha256   SHA-256 of the prompt's token ids, each as four bytes, least significant first
++    token_ids       the answer's token ids so far, every one of them, in order
++    steps           how many of them each frame held, in order; chat's first frame (its role) holds none
++    sent_sha256     SHA-256 over what each frame said: the JSON text of its ``delta`` (chat) exactly as written, and one
++                    line feed after each
++    id, created     the answer's, which every frame of it carries
++
++This server goes on only where it can show that the answer it would make is the one the client has. It renders the
++prompt as for a first try and refuses where it is not the prompt the answer began on; it reads the ids back through the
++request's own detokenizer, stop-string state, parser and stop checks, one frame's ids at a time as the first try's loop
++read them, and refuses where what that says is not what the client was given; then it makes the rest as the engine
++makes any answer, the ids being the output it already has (``SamplingParams.resumed_token_ids``), and streams it under
++the answer's id and ``created``, with no role frame and no prompt ids, tool calls numbered on from those already sent,
++and a usage that counts the whole answer. A refusal is 422 of type ``resume_mismatch``, never 409 and never a server
++error: the load balancer ends the answer as a cut.
++
++The checks tell a mistake from the answer it was meant for; they are no proof of who asks. A caller that reaches the
++server itself and forges the member has its own answer begin with ids it chose (each is checked to be one of the
++model's): it is that caller's own request, in its own context and its own cache salt, and no other request reads it.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import struct
++from collections.abc import Sequence
++from dataclasses import dataclass
++from typing import Annotated, Any
++
++from pydantic import BaseModel, ConfigDict, Field
++
++# The request member, and the type of the error that refuses it.
++MEMBER = "edk_resume"
++REFUSAL_TYPE = "resume_mismatch"
++# The answer so far is at most the window (D12): 131,072 tokens.
++MAX_RESUMED = 131_072
++
++# What the load balancer writes: a token id is an unsigned 32-bit number, a count a small one, a digest 64 lowercase
++# hex digits, and the answer's id one this server makes (D39: `chatcmpl-` and 16 hex digits), so it names no other
++# thing.
++_ID = Annotated[int, Field(strict=True, ge=0, lt=2**32)]
++_COUNT = Annotated[int, Field(strict=True, ge=0, lt=2**31)]
++_DIGEST = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{64}$")]
++
++
++class EdkResume(BaseModel):
++    """The member that asks a server to go on with an answer: every part of it, none else."""
++
++    model_config = ConfigDict(extra="forbid")
++
++    release: Annotated[str, Field(strict=True, min_length=1, max_length=256)]
++    prompt_sha256: _DIGEST
++    token_ids: Annotated[list[_ID], Field(max_length=MAX_RESUMED)]
++    steps: Annotated[list[_COUNT], Field(max_length=MAX_RESUMED + 1)]
++    sent_sha256: _DIGEST
++    id: Annotated[str, Field(strict=True, pattern=r"^(chatcmpl|cmpl)-[0-9a-f]{16}$")]
++    created: Annotated[int, Field(strict=True, ge=0, lt=2**63)]
++
++
++class Refused(Exception):
++    """An answer this server will not go on with; its words are the 422's message."""
++
++
++@dataclass
++class Resumed:
++    """What an answer that goes on carries from its replay to its stream: the answer's own id and creation time, the
++    output tokens it has, and the stream processor (its parser, its counts) as the first try's was after those
++    frames."""
++
++    id: str
++    created: int
++    ids: list[int]
++    processor: Any = None
++    # The text the answer's frames said so far (what the detokenizer read).
++    text: str = ""
++    # The reasoning tokens so far, which the whole answer's usage counts.
++    reasoning_tokens: int = 0
++
++
++def own_release() -> str | None:
++    """The build this server is: the image's, which the statistics say as ``server.bundle``. None where unknown."""
++    return os.environ.get("INKLING_BUILD") or None
++
++
++def refusal(what: str) -> Refused:
++    """A refusal that names what failed, what to do, and what is kept."""
++    return Refused(
++        f"edk_resume is refused: {what}. Nothing was generated here. Send the request again without edk_resume to "
++        "answer it from the start; what was already sent to the client stays as it was sent."
++    )
++
++
++def prompt_digest(ids: Sequence[int]) -> str:
++    """The hash of a prompt as the load balancer names it: each id as four bytes, least significant first, in order."""
++    try:
++        return hashlib.sha256(struct.pack(f"<{len(ids)}I", *ids)).hexdigest()
++    except struct.error:
++        raise refusal("a prompt id does not fit four bytes") from None
++
++
++class Sent:
++    """The hash of what an answer's frames said, a frame at a time: the JSON text of its delta, and a line feed."""
++
++    def __init__(self) -> None:
++        self._hash = hashlib.sha256()
++
++    def add(self, text: str) -> None:
++        try:
++            self._hash.update(text.encode("utf-8"))
++        except UnicodeEncodeError:
++            raise refusal("a frame holds text that is not UTF-8, which cannot have been sent") from None
++        self._hash.update(b"\n")
++
++    def hexdigest(self) -> str:
++        return self._hash.hexdigest()
++
++
++_DECODER = json.JSONDecoder()
++
++
++def member_text(frame: str, prefix: str) -> str:
++    """The JSON text of the value that follows ``prefix`` in a frame, exactly as the frame writes it.
++
++    ``prefix`` is the frame's own spelling up to the value (``"choices":[{"index":0,"delta":``). The value is read from
++    there to its end by a JSON reader, so that its text is what a reader of the wire takes as that member. A quote in
++    a string is always escaped, so ``prefix`` is found nowhere inside one."""
++    at = frame.find(prefix)
++    if at < 0:
++        raise refusal("a frame this server wrote is not in the shape its replay reads, so what was sent cannot be told")
++    start = at + len(prefix)
++    try:
++        _, end = _DECODER.raw_decode(frame, start)
++    except ValueError:
++        raise refusal("a frame this server wrote did not read back, so what was sent cannot be told") from None
++    return frame[start:end]
++
++
++class _Answer:
++    """The part of an engine request that the engine's own stop check reads (``check_stop``)."""
++
++    pooling_params = None
++    stop_reason = None
++    status = None
++    answer_open = False
++
++    def __init__(self, params: Any, prompt_len: int) -> None:
++        self.sampling_params = params
++        self.max_tokens = params.max_tokens
++        self.output_token_ids: list[int] = []
++        self._prompt_len = prompt_len
++
++    @property
++    def num_output_tokens(self) -> int:
++        return len(self.output_token_ids)
++
++    @property
++    def num_tokens(self) -> int:
++        return self._prompt_len + len(self.output_token_ids)
++
++
++def check(
++    member: EdkResume,
++    request: Any,
++    params: Any,
++    stop_params: Any,
++    prompt_ids: Sequence[int],
++    vocab_size: int,
++    max_model_len: int,
++) -> None:
++    """Everything that can be told of a continuation before its frames are read back. Raises Refused.
++
++    ``params`` are the request's sampling parameters as the route made them; ``stop_params`` are those with the model's
++    generation config applied, as the engine holds them, which the engine's stop check is asked of."""
++    from vllm.sampling_params import SamplingType
++    from vllm.v1.core.sched.utils import check_stop
++
++    own = own_release()
++    if own is None:
++        raise refusal("this server does not know which build it is, so it cannot tell whether the answer is its build's")
++    if member.release != own:
++        raise refusal("the answer began on another build than this server's")
++    if not request.stream:
++        raise refusal("only a stream goes on: the answer was a stream")
++    if not request.return_token_ids:
++        raise refusal("the first try's frames carried token ids (return_token_ids true), and this request asks for none")
++    if (getattr(request, "n", None) or 1) != 1 or getattr(request, "echo", None) or getattr(request, "use_beam_search", None):
++        raise refusal("an answer with several choices, a beam or an echoed prompt is not one that goes on")
++    if params.structured_outputs is not None:
++        raise refusal(
++            "an answer held to a grammar (a response format, a structured output) does not go on here: the grammar's "
++            "state at the cut is the first server's"
++        )
++    if params.sampling_type == SamplingType.RANDOM_SEED:
++        raise refusal(
++            "a seeded answer with a temperature is one draw that only the engine that began it can go on with; "
++            "a seed with temperature 0 goes on"
++        )
++    ids, steps = member.token_ids, member.steps
++    if prompt_digest(prompt_ids) != member.prompt_sha256:
++        raise refusal("the prompt this server renders from the request is not the prompt the answer began on")
++    if not steps or sum(steps) != len(ids) or len(steps) > len(ids) + 1:
++        raise refusal("its steps do not account for its token ids frame by frame")
++    if len(prompt_ids) + len(ids) >= max_model_len:
++        raise refusal("the prompt and the ids already fill the context: nothing is left to go on with")
++    if ids and max(ids) >= vocab_size:
++        raise refusal("a token id is not one of the model's")
++    answer = _Answer(stop_params, len(prompt_ids))
++    for token in ids:
++        answer.output_token_ids.append(token)
++        if check_stop(answer, max_model_len):
++            raise refusal(
++                "the ids it was given already end the answer (a stop token, the length, or a repeat), so there is "
++                "nothing left to go on with"
++            )
++
++
++def name_answer(parser: Any, answer_id: str) -> None:
++    """Tell a stream's parser the id of the answer it reads, so the ids of its tool calls are made of it. The route's
++    parser holds the model's own behind adapters (a delegating parser's reasoning and tool passes, each an engine
++    parser in `_parser_engine`): every one that takes an answer's id is told."""
++    seen: set[int] = set()
++    stack = [parser]
++    while stack:
++        part = stack.pop()
++        if part is None or id(part) in seen:
++            continue
++        seen.add(id(part))
++        if hasattr(type(part), "answer_id"):
++            part.answer_id = answer_id
++        # Only what the object itself holds (never an attribute made on asking, as a test's mock makes them).
++        held = getattr(part, "__dict__", {})
++        stack.extend(held.get(name) for name in ("_tool_parser", "_reasoning_parser", "_parser_engine"))
+diff --git a/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py b/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
+--- a/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
++++ b/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
+@@ -100,6 +100,14 @@ def served_form() -> list[dict[str, Any]]:
+     if _served is None:
+         _served = [{"route": route, "fields": _model_keys(module, names), "others": "ignored"}
+                    for route, module, names in sorted(BODY_ROUTES)]
++        # Going on with an answer that was cut (D53): the one build whose answers this server goes on with, its
++        # own (none where it does not know which it is). A load balancer compares the build an answer began on.
++        from vllm.entrypoints.resume import MEMBER, own_release
++
++        release = own_release()
++        for form in _served:
++            if MEMBER in form["fields"]:
++                form["fields"][MEMBER] = [release] if release else []
+     return _served
+ 
+ 
+diff --git a/vllm/parser/engine/parser_engine.py b/vllm/parser/engine/parser_engine.py
+--- a/vllm/parser/engine/parser_engine.py
++++ b/vllm/parser/engine/parser_engine.py
+@@ -6,6 +6,7 @@ extraction with a single `StreamingParserEngine`.
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import json
+ from collections.abc import Sequence
+ from functools import cached_property
+@@ -993,7 +994,20 @@ class ParserEngine(Parser):
+         while len(self._tool_slots) <= idx:
+             self._tool_slots.append(ToolCallSlot())
+ 
++    # The id of the answer a stream is (D53). Where it is set, a streamed call's id
++    # is made of it and the call's place in the answer, in the form the random ids
++    # have, so a server that goes on with the answer after a cut says the ids the
++    # first server said.
++    answer_id: str | None = None
++    _answer_calls = 0
++
+     def _ensure_tool_id(self, slot: ToolCallSlot, name: str) -> None:
++        if not slot.id and self.answer_id is not None:
++            digest = hashlib.sha256(
++                f"{self.answer_id}\n{self._answer_calls}".encode()
++            ).hexdigest()
++            slot.id = f"chatcmpl-tool-{digest[:16]}"
++            self._answer_calls += 1
+         if not slot.id:
+             state = self._stream_state
+             slot.id = make_tool_call_id(
+diff --git a/vllm/sampling_params.py b/vllm/sampling_params.py
+--- a/vllm/sampling_params.py
++++ b/vllm/sampling_params.py
+@@ -439,6 +439,12 @@ class SamplingParams(
+     `close`, the tokens after which it is not open. With it, a caller's stop id
+     or stop string ends the turn only where it falls in an open answer: in the
+     model's thinking, a header or a tool call it ends nothing."""
++    resumed_token_ids: list[int] | None = None
++    """The output tokens an answer that goes on after a cut already has
++    (`edk_resume`, D53): set only by the route's own checks. The engine holds
++    them as output it already made, as a request preempted after some of its
++    answer holds them; the detokenizer reads them as it read them the first
++    time."""
+     # Fields used for bad words
+     bad_words: list[str] | None = None
+     """Words that are not allowed to be generated. More precisely, only the
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1304,11 +1304,20 @@ class Scheduler(SchedulerInterface):
+ 
+                     # Track first scheduled prefill, not post-preemption repeat prefills
+                     if request.prefill_stats and request.num_preemptions <= 0:
+-                        assert num_computed_tokens <= request.num_prompt_tokens
++                        # An answer that goes on after a cut (D53) holds output
++                        # beyond its prompt, and a cache may hold that too: only
++                        # the prompt's part of a hit is said to be cached.
++                        assert num_computed_tokens <= request.num_tokens
++                        prompt_local_hit = min(
++                            num_new_local_computed_tokens, request.num_prompt_tokens
++                        )
+                         request.prefill_stats.set(
+                             num_prompt_tokens=request.num_prompt_tokens,
+-                            num_local_cached_tokens=num_new_local_computed_tokens,
+-                            num_external_cached_tokens=num_external_computed_tokens,
++                            num_local_cached_tokens=prompt_local_hit,
++                            num_external_cached_tokens=min(
++                                num_external_computed_tokens,
++                                request.num_prompt_tokens - prompt_local_hit,
++                            ),
+                         )
+                     self._set_kv_fetch_stage(
+                         request, KV_FETCH_WAITING_TO_START if load_kv_async else None
+diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
+--- a/vllm/v1/engine/output_processor.py
++++ b/vllm/v1/engine/output_processor.py
+@@ -332,6 +332,14 @@ class RequestState:
+                 tokenizer=tokenizer,
+                 request=request,
+             )
++            # An answer that goes on after a cut already has output tokens
++            # (D53): the detokenizer reads them as it read them the first time
++            # (its text, its stop-string window and its held-back characters
++            # are then as they were); what it says of them the client has.
++            resumed = sampling_params.resumed_token_ids or []
++            if resumed and detokenizer is not None:
++                detokenizer.update(list(resumed), False)
++                detokenizer.get_next_output_text(False, True)
+             max_tokens_param = sampling_params.max_tokens
+             top_p = sampling_params.top_p
+             n = sampling_params.n
+@@ -343,6 +351,7 @@ class RequestState:
+             top_p = None
+             n = None
+             temperature = None
++            resumed = []
+             assert request.pooling_params is not None
+             output_kind = request.pooling_params.output_kind
+ 
+@@ -373,6 +382,8 @@ class RequestState:
+         if state.stats is not None and sampling_params is not None:
+             state.stats.is_watermarked = bool(sampling_params.watermarking)
+             state.stats.is_watermark_skipped = sampling_params._watermarking_skipped
++        # Tokens the client already has are not sent again (D53).
++        state.sent_tokens_offset = len(resumed)
+         return state
+ 
+     def make_request_output(
+diff --git a/vllm/v1/request.py b/vllm/v1/request.py
+--- a/vllm/v1/request.py
++++ b/vllm/v1/request.py
+@@ -170,6 +170,24 @@ class Request:
+                 for t, is_tok in zip(self.prompt_token_ids, self.prompt_is_token_ids)
+             )
+ 
++        # An answer that goes on after a cut arrives with the output tokens it
++        # already has (D53), as a request preempted after some of its answer
++        # holds them: the prompt and they are prefilled together, the sampler
++        # counts them as output (penalties, min_tokens), the scheduler counts
++        # them against max_tokens, and whether the visible answer is open at
++        # the last of them (D52) is read from them.
++        resumed = sampling_params.resumed_token_ids if sampling_params else None
++        if resumed:
++            self._output_token_ids.extend(resumed)
++            self._all_token_ids.extend(resumed)
++            answer_stops = sampling_params.answer_stops
++            if answer_stops is not None:
++                for token_id in resumed:
++                    if token_id in answer_stops["open"]:
++                        self.answer_open = True
++                    elif token_id in answer_stops["close"]:
++                        self.answer_open = False
++
+         # Used in async scheduling.
+         self.num_output_placeholders = 0
+         # In-flight steps that added to num_output_placeholders.

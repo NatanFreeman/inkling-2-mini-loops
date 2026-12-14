@@ -1,0 +1,94 @@
+--- a/dist/core/tools/bash.js	2026-11-29 09:42:36.209947993 +0200
++++ b/dist/core/tools/bash.js	2026-11-29 09:43:19.546885907 +0200
+@@ -14,6 +14,12 @@
+ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "./truncate.js";
+ const MAX_TIMEOUT_MS = 2_147_483_647;
+ const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
++// Inkling: a command given no timeout gets this one, so a command that never returns (a dev server, a watch-mode test
++// runner, an editor or prompt waiting on input) cannot block an agent nobody watches until its task's time is gone.
++const DEFAULT_TIMEOUT_SECONDS = (() => {
++    const value = Number(process.env.PI_BASH_DEFAULT_TIMEOUT_SECONDS);
++    return Number.isFinite(value) && value > 0 ? value : 600;
++})();
+ function resolveTimeoutMs(timeout) {
+     if (timeout === undefined)
+         return undefined;
+@@ -28,7 +34,7 @@
+ }
+ const bashSchema = Type.Object({
+     command: Type.String({ description: "Bash command to execute" }),
+-    timeout: Type.Optional(Type.Number({ description: "Timeout in seconds (optional, no default timeout)" })),
++    timeout: Type.Optional(Type.Number({ description: `Timeout in seconds (optional, default ${DEFAULT_TIMEOUT_SECONDS}). The command and its process group are killed when it expires.` })),
+ });
+ /**
+  * Create bash operations using pi's built-in local shell execution backend.
+@@ -66,6 +72,10 @@
+                 trackDetachedChildPid(child.pid);
+             let timedOut = false;
+             let timeoutHandle;
++            let exitSignal = null;
++            child.once("exit", (_code, signalName) => {
++                exitSignal = signalName;
++            });
+             const onAbort = () => {
+                 if (child.pid)
+                     killProcessTree(child.pid);
+@@ -98,7 +108,7 @@
+                 if (timedOut) {
+                     throw new Error(`timeout:${timeout}`);
+                 }
+-                return { exitCode };
++                return { exitCode, signal: exitSignal };
+             }
+             finally {
+                 if (child.pid)
+@@ -226,7 +236,7 @@
+     return {
+         name: "bash",
+         label: "bash",
+-        description: `Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.`,
++        description: `Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds (default ${DEFAULT_TIMEOUT_SECONDS}); run servers and watchers in the background with their output sent to a file.`,
+         promptSnippet: "Execute bash commands (ls, grep, find, etc.)",
+         promptGuidelines: exposeSessionEnvironment
+             ? ["Inspect PI_* environment variables for current model and session details."]
+@@ -317,14 +327,17 @@
+             const appendStatus = (text, status) => `${text ? `${text}\n\n` : ""}${status}`;
+             try {
+                 let exitCode;
++                let exitSignal;
++                const effectiveTimeout = timeout ?? DEFAULT_TIMEOUT_SECONDS;
+                 try {
+                     const result = await ops.exec(spawnContext.command, spawnContext.cwd, {
+                         onData: handleData,
+                         signal,
+-                        timeout,
++                        timeout: effectiveTimeout,
+                         env: spawnContext.env,
+                     });
+                     exitCode = result.exitCode;
++                    exitSignal = result.signal;
+                 }
+                 catch (err) {
+                     const snapshot = await finishOutput();
+@@ -334,13 +347,19 @@
+                     }
+                     if (err instanceof Error && err.message.startsWith("timeout:")) {
+                         const timeoutSecs = err.message.split(":")[1];
+-                        throw new Error(appendStatus(text, `Command timed out after ${timeoutSecs} seconds`));
++                        throw new Error(appendStatus(text, timeout === undefined
++                            ? `Command timed out after ${timeoutSecs} seconds, the default timeout (no timeout was given), and was killed with its process group. Pass a larger timeout for a command that needs longer; run a server or watcher in the background with its output sent to a file.`
++                            : `Command timed out after ${timeoutSecs} seconds and was killed with its process group`));
+                     }
+                     throw err;
+                 }
+                 const snapshot = await finishOutput();
+                 const { text: outputText, details } = formatOutput(snapshot);
+-                if (exitCode !== 0 && exitCode !== null) {
++                if (exitCode === null || exitCode === undefined) {
++                    // Killed by a signal (the OOM killer, a kill of the shell itself): no exit code, never a success.
++                    throw new Error(appendStatus(outputText, `Command was killed by signal ${exitSignal ?? "(unknown)"} and has no exit code`));
++                }
++                if (exitCode !== 0) {
+                     throw new Error(appendStatus(outputText, `Command exited with code ${exitCode}`));
+                 }
+                 return { content: [{ type: "text", text: outputText }], details };

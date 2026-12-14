@@ -1,0 +1,193 @@
+diff --git a/vllm/entrypoints/anthropic/protocol.py b/vllm/entrypoints/anthropic/protocol.py
+--- a/vllm/entrypoints/anthropic/protocol.py
++++ b/vllm/entrypoints/anthropic/protocol.py
+@@ -312,6 +312,14 @@ class AnthropicMessagesRequest(BaseModel):
+             "Ignored when `mm_payload` is set."
+         ),
+     )
++    kv_scope_kind: str | None = Field(
++        default=None,
++        description="What the line of work is: agent, subagent, fork or oneshot (the statistics name it so).",
++    )
++    kv_scope_parent: str | None = Field(
++        default=None,
++        description="The kv_scope of the line a subagent, fork or oneshot comes from.",
++    )
+     kv_scope: str | None = Field(
+         default=None,
+         description=KV_SCOPE_DESCRIPTION,
+diff --git a/vllm/entrypoints/anthropic/serving.py b/vllm/entrypoints/anthropic/serving.py
+--- a/vllm/entrypoints/anthropic/serving.py
++++ b/vllm/entrypoints/anthropic/serving.py
+@@ -743,6 +743,8 @@ class AnthropicServingMessages(OpenAIServingChat):
+             watermarking=anthropic_request.watermarking,
+             cache_salt=anthropic_request.cache_salt,
+             kv_scope=anthropic_request.kv_scope,
++            kv_scope_kind=anthropic_request.kv_scope_kind,
++            kv_scope_parent=anthropic_request.kv_scope_parent,
+             kv_transfer_params=anthropic_request.kv_transfer_params,
+             ec_transfer_params=anthropic_request.ec_transfer_params,
+             vllm_xargs=anthropic_request.vllm_xargs,
+diff --git a/vllm/entrypoints/generate/base/serving.py b/vllm/entrypoints/generate/base/serving.py
+--- a/vllm/entrypoints/generate/base/serving.py
++++ b/vllm/entrypoints/generate/base/serving.py
+@@ -10,7 +10,7 @@ from fastapi import Request
+ from vllm import RequestOutput
+ from vllm.exceptions import VLLMValidationError
+ from vllm.entrypoints import served_fields
+-from vllm.entrypoints.kv_scope import check_kv_scope, line_of_work
++from vllm.entrypoints.kv_scope import LINE_KINDS, check_kind, check_kv_scope, line_of_work
+ from vllm.engine.protocol import EngineClient
+ from vllm.entrypoints.generate.base.protocol import (
+     PRIORITY_MAX,
+@@ -250,7 +250,10 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
+                 "server's session identity is kv_scope; send it alone",
+                 parameter="session_id",
+             )
+-        return line_of_work(request.cache_salt, scope)
++        kind, parent = check_kind(request, scope)
++        line = line_of_work(request.cache_salt, scope)
++        LINE_KINDS.note(line, kind, None if parent is None else line_of_work(request.cache_salt, parent))
++        return line
+ 
+     @staticmethod
+     def _get_priority(
+diff --git a/vllm/entrypoints/kv_scope.py b/vllm/entrypoints/kv_scope.py
+--- a/vllm/entrypoints/kv_scope.py
++++ b/vllm/entrypoints/kv_scope.py
+@@ -76,6 +76,60 @@ def line_of_work(cache_salt: str | None, scope: str) -> str:
+     return digest.hexdigest()
+ 
+ 
++KINDS = ("agent", "subagent", "fork", "oneshot")
++MAX_LINES_KNOWN = 65536
++
++
++class LineKinds:
++    """Each line of work's stated kind and parent line, kept in this API process for the statistics (D20): each
++    request of a line says the same, one that says nothing keeps what was said, the oldest known line forgotten
++    first past MAX_LINES_KNOWN. Nothing here changes what is cached or answered."""
++
++    def __init__(self) -> None:
++        from collections import OrderedDict
++
++        self._lines: OrderedDict[str, tuple[str, str | None]] = OrderedDict()
++
++    def note(self, line: str, kind: str | None, parent_line: str | None) -> None:
++        if kind is None:
++            if line in self._lines:
++                self._lines.move_to_end(line)
++            return
++        self._lines[line] = (kind, parent_line)
++        self._lines.move_to_end(line)
++        while len(self._lines) > MAX_LINES_KNOWN:
++            self._lines.popitem(last=False)
++
++    def of(self, line: str) -> tuple[str, str | None]:
++        return self._lines.get(line, ("unstated", None))
++
++
++LINE_KINDS = LineKinds()
++
++
++def check_kind(request: Any, scope: str) -> tuple[str | None, str | None]:
++    """The request's stated kind and parent kv_scope, or a 400 (never quoting what was sent)."""
++    kind = getattr(request, "kv_scope_kind", None)
++    parent = getattr(request, "kv_scope_parent", None)
++    if kind is None:
++        if parent is not None:
++            raise VLLMValidationError("kv_scope_parent is given with kv_scope_kind; send both or neither",
++                                      parameter="kv_scope_parent")
++        return None, None
++    if kind not in KINDS:
++        raise VLLMValidationError(f"kv_scope_kind must be one of {', '.join(KINDS)}", parameter="kv_scope_kind")
++    if parent is not None:
++        parent = check_kv_scope(parent)
++        if parent == scope:
++            raise VLLMValidationError("kv_scope_parent names the line itself", parameter="kv_scope_parent")
++    if kind == "agent" and parent is not None:
++        raise VLLMValidationError("an agent's line has no parent: send no kv_scope_parent", parameter="kv_scope_parent")
++    if kind in ("subagent", "fork") and parent is None:
++        raise VLLMValidationError(f"a {kind}'s line names its parent: send kv_scope_parent, the parent line's kv_scope",
++                                  parameter="kv_scope_parent")
++    return kind, parent
++
++
+ class _Held:
+     """The engine's outputs for one request, holding its line of work until the last."""
+ 
+diff --git a/vllm/entrypoints/openai/chat_completion/protocol.py b/vllm/entrypoints/openai/chat_completion/protocol.py
+--- a/vllm/entrypoints/openai/chat_completion/protocol.py
++++ b/vllm/entrypoints/openai/chat_completion/protocol.py
+@@ -535,6 +535,14 @@ class ChatCompletionRequest(OpenAIBaseModel):
+         ),
+     )
+ 
++    kv_scope_kind: str | None = Field(
++        default=None,
++        description="What the line of work is: agent, subagent, fork or oneshot (the statistics name it so).",
++    )
++    kv_scope_parent: str | None = Field(
++        default=None,
++        description="The kv_scope of the line a subagent, fork or oneshot comes from.",
++    )
+     kv_scope: str | None = Field(
+         default=None,
+         description=KV_SCOPE_DESCRIPTION,
+diff --git a/vllm/entrypoints/openai/completion/protocol.py b/vllm/entrypoints/openai/completion/protocol.py
+--- a/vllm/entrypoints/openai/completion/protocol.py
++++ b/vllm/entrypoints/openai/completion/protocol.py
+@@ -239,6 +239,14 @@ class CompletionRequest(OpenAIBaseModel):
+         ),
+     )
+ 
++    kv_scope_kind: str | None = Field(
++        default=None,
++        description="What the line of work is: agent, subagent, fork or oneshot (the statistics name it so).",
++    )
++    kv_scope_parent: str | None = Field(
++        default=None,
++        description="The kv_scope of the line a subagent, fork or oneshot comes from.",
++    )
+     kv_scope: str | None = Field(
+         default=None,
+         description=KV_SCOPE_DESCRIPTION,
+diff --git a/vllm/entrypoints/openai/responses/protocol.py b/vllm/entrypoints/openai/responses/protocol.py
+--- a/vllm/entrypoints/openai/responses/protocol.py
++++ b/vllm/entrypoints/openai/responses/protocol.py
+@@ -664,6 +664,14 @@ class ResponsesRequest(OpenAIBaseModel):
+             "Ignored when `mm_payload` is set."
+         ),
+     )
++    kv_scope_kind: str | None = Field(
++        default=None,
++        description="What the line of work is: agent, subagent, fork or oneshot (the statistics name it so).",
++    )
++    kv_scope_parent: str | None = Field(
++        default=None,
++        description="The kv_scope of the line a subagent, fork or oneshot comes from.",
++    )
+     kv_scope: str | None = Field(
+         default=None,
+         description=KV_SCOPE_DESCRIPTION,
+diff --git a/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py b/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
+--- a/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
++++ b/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
+@@ -177,6 +177,17 @@ def project(part: dict[str, Any], readings: dict[str, Any], version: int, server
+     if version >= 8:
+         for entry in doc["scopes"]["directory"].values():
+             entry["cpu_resumable_tokens"] = 0
++    # Each listed line's kind and parent as its requests stated them (kept in this API process), and the counts by
++    # kind from the listed entries.
++    from vllm.entrypoints.kv_scope import LINE_KINDS
++
++    scopes = doc["scopes"]
++    kinds = {kind: dict.fromkeys(("running", "waiting", "retained_gpu", "retained_cpu"), 0) for kind in scopes["kinds"]}
++    for line, entry in scopes["directory"].items():
++        kind, parent = LINE_KINDS.of(line)
++        entry["kind"], entry["parent"] = kind, parent
++        kinds[kind][entry["state"]] += 1
++    scopes["kinds"] = kinds
+     return doc
+ 
+ 

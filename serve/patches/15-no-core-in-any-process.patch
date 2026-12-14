@@ -1,0 +1,46 @@
+diff --git a/vllm/env_override.py b/vllm/env_override.py
+--- a/vllm/env_override.py
++++ b/vllm/env_override.py
+@@ -5,6 +5,42 @@ import importlib.util
+ import os
+ 
+ 
++def _no_core_dumps() -> None:
++    """In the Inkling image, no process of the server leaves a core that holds a conversation, whatever the host
++    does with one (D29; the reference's patches 48 and 53): the dump filter 0 (written first, while this process may
++    still write its own /proc files, and only where it is not 0 already), the core limit 0, and the process not
++    dumpable, which a host's pipe to a program (apport, systemd-coredump) does not ignore; each read back. A process
++    that cannot be made so stops, saying which."""
++    import ctypes
++    import resource
++    import sys
++
++    try:
++        with open("/proc/self/coredump_filter") as f:
++            current = int(f.read().strip(), 16)
++        if current != 0:
++            with open("/proc/self/coredump_filter", "w") as f:
++                f.write("0")
++        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
++        libc = ctypes.CDLL(None, use_errno=True)
++        PR_SET_DUMPABLE, PR_GET_DUMPABLE = 4, 3
++        if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
++            raise OSError(ctypes.get_errno(), "prctl(PR_SET_DUMPABLE)")
++        with open("/proc/self/coredump_filter") as f:
++            filt = int(f.read().strip(), 16)
++        if filt != 0 or resource.getrlimit(resource.RLIMIT_CORE) != (0, 0) or libc.prctl(PR_GET_DUMPABLE, 0, 0, 0,
++                                                                                         0) != 0:
++            raise OSError("a core setting did not hold")
++    except OSError as error:
++        print(f"inkling-2-mini: STOPPED: this process cannot be kept from leaving a core ({type(error).__name__}): "
++              "run the image as its runbook does (--ulimit core=0:0)", file=sys.stderr, flush=True)
++        sys.exit(2)
++
++
++if os.path.exists("/opt/inkling/serves/inkling-2-mini"):
++    _no_core_dumps()
++
++
+ def _get_torch_root():
+     """Locate the installed torch package without importing it."""
+     spec = importlib.util.find_spec("torch")

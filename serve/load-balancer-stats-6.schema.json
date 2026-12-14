@@ -1,0 +1,1959 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "title": "GET /v1/load_balancer/stats, schema_version 6",
+ "description": "The whole document, closed at every object: any change to it is a new schema_version, and a reader refuses a document of another. A reader also holds what a shape cannot say: the README's Load-balancer statistics, What a reader refuses.",
+ "type": "object",
+ "additionalProperties": false,
+ "required": [
+  "schema_version",
+  "timestamp",
+  "instance_id",
+  "paused",
+  "pause_state",
+  "accepting_requests",
+  "state_seq",
+  "requests",
+  "tokens",
+  "kv_cache",
+  "scopes",
+  "capacity",
+  "sleeping",
+  "server",
+  "telemetry"
+ ],
+ "properties": {
+  "schema_version": {
+   "type": "integer",
+   "const": 6
+  },
+  "timestamp": {
+   "type": "number"
+  },
+  "instance_id": {
+   "type": "string"
+  },
+  "paused": {
+   "type": "boolean"
+  },
+  "pause_state": {
+   "enum": [
+    "UNPAUSED",
+    "PAUSED_NEW",
+    "PAUSED_ALL"
+   ]
+  },
+  "accepting_requests": {
+   "type": "boolean"
+  },
+  "state_seq": {
+   "type": "integer",
+   "minimum": 0
+  },
+  "requests": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "running",
+    "waiting",
+    "waiting_for_remote_kv",
+    "waiting_for_streaming_input",
+    "prefill_in_flight",
+    "decode_in_flight",
+    "max_num_seqs",
+    "free_seq_slots",
+    "preemptions_total",
+    "oldest_waiting_arrival_time",
+    "prefill_capacity_bound"
+   ],
+   "properties": {
+    "running": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "waiting": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "waiting_for_remote_kv": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "waiting_for_streaming_input": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "prefill_in_flight": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "decode_in_flight": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "max_num_seqs": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "free_seq_slots": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "preemptions_total": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "oldest_waiting_arrival_time": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "prefill_capacity_bound": {
+     "type": "boolean"
+    }
+   }
+  },
+  "tokens": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "running_prompt_tokens",
+    "running_output_tokens",
+    "running_computed_tokens",
+    "running_prefill_remaining_tokens",
+    "running_max_tokens_remaining",
+    "waiting_prompt_tokens",
+    "waiting_computed_tokens",
+    "waiting_prefill_remaining_tokens",
+    "waiting_for_remote_kv_tokens",
+    "max_waiting_prompt_tokens",
+    "max_num_batched_tokens",
+    "max_model_len"
+   ],
+   "properties": {
+    "running_prompt_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "running_output_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "running_computed_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "running_prefill_remaining_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "running_max_tokens_remaining": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "waiting_prompt_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "waiting_computed_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "waiting_prefill_remaining_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "waiting_for_remote_kv_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "max_waiting_prompt_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "max_num_batched_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "max_model_len": {
+     "type": "integer",
+     "minimum": 0
+    }
+   }
+  },
+  "kv_cache": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "gpu",
+    "cpu"
+   ],
+   "properties": {
+    "gpu": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "block_size_tokens",
+      "kv_cache_groups_total",
+      "full_attention_groups",
+      "sliding_window_group_cap_blocks",
+      "blocks_per_full_context_seq",
+      "total_blocks",
+      "blocks",
+      "watermark_blocks",
+      "allocatable_blocks_above_watermark",
+      "max_new_seq_tokens_without_waiting",
+      "evicted_blocks_total"
+     ],
+     "properties": {
+      "block_size_tokens": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "kv_cache_groups_total": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "full_attention_groups": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "sliding_window_group_cap_blocks": {
+       "type": "array",
+       "items": {
+        "type": "integer",
+        "minimum": 0
+       }
+      },
+      "blocks_per_full_context_seq": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "total_blocks": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "blocks": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "in_use",
+        "retained",
+        "other_cached",
+        "empty"
+       ],
+       "properties": {
+        "in_use": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "retained": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "other_cached": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "empty": {
+         "type": "integer",
+         "minimum": 0
+        }
+       }
+      },
+      "watermark_blocks": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "allocatable_blocks_above_watermark": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "max_new_seq_tokens_without_waiting": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "evicted_blocks_total": {
+       "type": "integer",
+       "minimum": 0
+      }
+     }
+    },
+    "cpu": {
+     "oneOf": [
+      {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "enabled"
+       ],
+       "properties": {
+        "enabled": {
+         "type": "boolean",
+         "const": false
+        }
+       }
+      },
+      {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "enabled",
+        "configured_gib",
+        "capacity_bytes",
+        "chunk_size_tokens",
+        "total_chunks",
+        "empty_chunks",
+        "cached_chunks",
+        "evictable_cached_chunks",
+        "write_pending_chunks",
+        "read_protected_chunks",
+        "retained_chunks",
+        "evicted_chunks_total",
+        "capacity_tokens",
+        "loads_in_flight",
+        "stores_in_flight"
+       ],
+       "properties": {
+        "enabled": {
+         "type": "boolean",
+         "const": true
+        },
+        "configured_gib": {
+         "type": "number"
+        },
+        "capacity_bytes": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "chunk_size_tokens": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "total_chunks": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "empty_chunks": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "cached_chunks": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "evictable_cached_chunks": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "write_pending_chunks": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "read_protected_chunks": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "retained_chunks": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "evicted_chunks_total": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "capacity_tokens": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "loads_in_flight": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "stores_in_flight": {
+         "type": "integer",
+         "minimum": 0
+        }
+       }
+      }
+     ]
+    }
+   }
+  },
+  "scopes": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "counts",
+    "gpu",
+    "cpu",
+    "directory_limit",
+    "directory_truncated",
+    "directory",
+    "kinds",
+    "unlisted"
+   ],
+   "properties": {
+    "counts": {
+     "$ref": "#/$defs/states"
+    },
+    "gpu": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "retained_scopes",
+      "retained_blocks",
+      "physical_retained_blocks",
+      "unique_retained_blocks",
+      "shared_retained_blocks",
+      "active_retained_blocks",
+      "free_retained_blocks",
+      "retained_tokens_total",
+      "physical_retained_tokens",
+      "unique_retained_tokens",
+      "shared_retained_tokens",
+      "min_scope_tokens",
+      "max_scope_tokens",
+      "avg_scope_tokens",
+      "demoted_blocks_total"
+     ],
+     "properties": {
+      "retained_scopes": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "retained_blocks": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "physical_retained_blocks": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "unique_retained_blocks": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "shared_retained_blocks": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "active_retained_blocks": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "free_retained_blocks": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "retained_tokens_total": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "physical_retained_tokens": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "unique_retained_tokens": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "shared_retained_tokens": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "min_scope_tokens": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "max_scope_tokens": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "avg_scope_tokens": {
+       "type": "number"
+      },
+      "demoted_blocks_total": {
+       "type": "integer",
+       "minimum": 0
+      }
+     }
+    },
+    "cpu": {
+     "oneOf": [
+      {
+       "type": "null"
+      },
+      {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "retained_scopes",
+        "retained_chunks",
+        "physical_retained_chunks",
+        "unique_retained_chunks",
+        "shared_retained_chunks",
+        "retained_tokens_total",
+        "min_scope_tokens",
+        "max_scope_tokens",
+        "avg_scope_tokens",
+        "cpu_only_scopes",
+        "cpu_only_tokens_total",
+        "demoted_chunks_total"
+       ],
+       "properties": {
+        "retained_scopes": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "retained_chunks": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "physical_retained_chunks": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "unique_retained_chunks": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "shared_retained_chunks": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "retained_tokens_total": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "min_scope_tokens": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "max_scope_tokens": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "avg_scope_tokens": {
+         "type": "number"
+        },
+        "cpu_only_scopes": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "cpu_only_tokens_total": {
+         "type": "integer",
+         "minimum": 0
+        },
+        "demoted_chunks_total": {
+         "type": "integer",
+         "minimum": 0
+        }
+       }
+      }
+     ]
+    },
+    "directory_limit": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "directory_truncated": {
+     "type": "boolean"
+    },
+    "directory": {
+     "type": "object",
+     "additionalProperties": false,
+     "patternProperties": {
+      "[0-9a-f]{64}": {
+       "$ref": "#/$defs/line"
+      }
+     }
+    },
+    "kinds": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "agent",
+      "subagent",
+      "fork",
+      "oneshot",
+      "unstated"
+     ],
+     "properties": {
+      "agent": {
+       "$ref": "#/$defs/states"
+      },
+      "subagent": {
+       "$ref": "#/$defs/states"
+      },
+      "fork": {
+       "$ref": "#/$defs/states"
+      },
+      "oneshot": {
+       "$ref": "#/$defs/states"
+      },
+      "unstated": {
+       "$ref": "#/$defs/states"
+      }
+     }
+    },
+    "unlisted": {
+     "$ref": "#/$defs/states"
+    }
+   }
+  },
+  "capacity": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "gpu_full_context_seqs_total",
+    "gpu_full_context_seqs_allocatable",
+    "cpu_full_context_seqs_total",
+    "running_growth_blocks",
+    "by_length"
+   ],
+   "properties": {
+    "gpu_full_context_seqs_total": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "gpu_full_context_seqs_allocatable": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "cpu_full_context_seqs_total": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "running_growth_blocks": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "by_length": {
+     "type": "array",
+     "items": {
+      "$ref": "#/$defs/length"
+     }
+    }
+   }
+  },
+  "sleeping": {
+   "type": "boolean"
+  },
+  "server": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "bundle",
+    "vllm_version",
+    "plan",
+    "model",
+    "max_model_len",
+    "dtype",
+    "quantization",
+    "kv_cache_dtype",
+    "gpu_memory_utilization",
+    "prefix_caching",
+    "kv_offloading_gib",
+    "max_images_per_request",
+    "unreadable",
+    "served"
+   ],
+   "properties": {
+    "bundle": {
+     "type": [
+      "string",
+      "null"
+     ],
+     "pattern": "[0-9a-f]{16}"
+    },
+    "vllm_version": {
+     "type": "string"
+    },
+    "plan": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "model": {
+     "type": "string"
+    },
+    "max_model_len": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "dtype": {
+     "type": "string"
+    },
+    "quantization": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "kv_cache_dtype": {
+     "type": "string"
+    },
+    "gpu_memory_utilization": {
+     "type": "number"
+    },
+    "prefix_caching": {
+     "type": "boolean"
+    },
+    "kv_offloading_gib": {
+     "type": "number",
+     "minimum": 0
+    },
+    "max_images_per_request": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    },
+    "served": {
+     "description": "What this server applies, by each route that takes a request body, the same for the life of its process: each route's top-level keys, each null (any value) or the list of the only values it applies (an empty list: the key accepted only absent or null), and what it does with a key it does not list. Routes each once and ascending, and each route's keys ascending, each 1 to 64 letters, digits or _ with an optional trailing [] (a form's repeated part): held by a reader, as a shape cannot say them.",
+     "type": "array",
+     "items": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+       "route",
+       "fields",
+       "others"
+      ],
+      "properties": {
+       "route": {
+        "type": "string"
+       },
+       "fields": {
+        "type": "object",
+        "additionalProperties": {
+         "type": [
+          "null",
+          "array"
+         ]
+        }
+       },
+       "others": {
+        "enum": [
+         "refused",
+         "ignored"
+        ]
+       }
+      }
+     }
+    }
+   }
+  },
+  "telemetry": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "age_seconds",
+    "schema_version",
+    "sample",
+    "gpus",
+    "host",
+    "server",
+    "serving"
+   ],
+   "properties": {
+    "age_seconds": {
+     "type": "number"
+    },
+    "schema_version": {
+     "type": "integer",
+     "const": 2
+    },
+    "sample": {
+     "type": "object",
+     "additionalProperties": false,
+     "required": [
+      "seq",
+      "taken_at",
+      "took_seconds",
+      "interval_seconds"
+     ],
+     "properties": {
+      "seq": {
+       "type": "integer",
+       "minimum": 0
+      },
+      "taken_at": {
+       "type": "number"
+      },
+      "took_seconds": {
+       "type": "number"
+      },
+      "interval_seconds": {
+       "type": "number"
+      }
+     }
+    },
+    "gpus": {
+     "$ref": "#/$defs/gpus"
+    },
+    "host": {
+     "$ref": "#/$defs/host"
+    },
+    "server": {
+     "$ref": "#/$defs/readings_server"
+    },
+    "serving": {
+     "$ref": "#/$defs/serving"
+    }
+   }
+  }
+ },
+ "$defs": {
+  "digest": {
+   "type": "string",
+   "pattern": "[0-9a-f]{64}"
+  },
+  "states": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "running",
+    "waiting",
+    "retained_gpu",
+    "retained_cpu"
+   ],
+   "properties": {
+    "running": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "waiting": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "retained_gpu": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "retained_cpu": {
+     "type": "integer",
+     "minimum": 0
+    }
+   }
+  },
+  "line": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "state",
+    "activity_seq",
+    "running_requests",
+    "waiting_requests",
+    "prompt_tokens",
+    "output_tokens",
+    "computed_tokens",
+    "prefill_remaining_tokens",
+    "max_tokens_remaining",
+    "gpu_retained_blocks",
+    "gpu_unique_blocks",
+    "gpu_shared_blocks",
+    "gpu_retained_tokens",
+    "gpu_resumable_tokens",
+    "gpu_unique_tokens",
+    "gpu_shared_tokens",
+    "cpu_retained_chunks",
+    "cpu_unique_chunks",
+    "cpu_shared_chunks",
+    "cpu_retained_tokens",
+    "context_tokens_headroom_to_max_model_len",
+    "additional_blocks_to_max_model_len",
+    "kind",
+    "parent"
+   ],
+   "properties": {
+    "state": {
+     "enum": [
+      "running",
+      "waiting",
+      "retained_gpu",
+      "retained_cpu"
+     ]
+    },
+    "activity_seq": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "running_requests": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "waiting_requests": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "prompt_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "output_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "computed_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "prefill_remaining_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "max_tokens_remaining": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "gpu_retained_blocks": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "gpu_unique_blocks": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "gpu_shared_blocks": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "gpu_retained_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "gpu_resumable_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "gpu_unique_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "gpu_shared_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "cpu_retained_chunks": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "cpu_unique_chunks": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "cpu_shared_chunks": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "cpu_retained_tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "context_tokens_headroom_to_max_model_len": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "additional_blocks_to_max_model_len": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "kind": {
+     "enum": [
+      "agent",
+      "subagent",
+      "fork",
+      "oneshot",
+      "unstated"
+     ]
+    },
+    "parent": {
+     "oneOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/$defs/digest"
+      }
+     ]
+    }
+   }
+  },
+  "length": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "tokens",
+    "blocks",
+    "gpu_total",
+    "gpu_empty",
+    "gpu_free",
+    "gpu_free_after_growth",
+    "cpu_total",
+    "cpu_empty"
+   ],
+   "properties": {
+    "tokens": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "blocks": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "gpu_total": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "gpu_empty": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "gpu_free": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "gpu_free_after_growth": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "cpu_total": {
+     "type": "integer",
+     "minimum": 0
+    },
+    "cpu_empty": {
+     "type": "integer",
+     "minimum": 0
+    }
+   }
+  },
+  "reasons": {
+   "type": "object",
+   "additionalProperties": {
+    "type": "string"
+   }
+  },
+  "gpu_process": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "pid",
+    "used_memory_bytes",
+    "unreadable"
+   ],
+   "properties": {
+    "pid": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "used_memory_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  },
+  "sensor": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "sensor",
+    "label",
+    "temperature_c",
+    "max_c",
+    "critical_c",
+    "unreadable"
+   ],
+   "properties": {
+    "sensor": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "label": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "temperature_c": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "max_c": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "critical_c": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  },
+  "chip": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "hwmon",
+    "chip",
+    "sensors",
+    "unreadable"
+   ],
+   "properties": {
+    "hwmon": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "chip": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "sensors": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "$ref": "#/$defs/sensor"
+     }
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  },
+  "temperatures": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "chips",
+    "unreadable"
+   ],
+   "properties": {
+    "chips": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "$ref": "#/$defs/chip"
+     }
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  },
+  "host_memory": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "total_bytes",
+    "available_bytes",
+    "used_bytes",
+    "free_bytes",
+    "cached_bytes",
+    "shmem_bytes",
+    "swap_total_bytes",
+    "swap_free_bytes",
+    "unreadable"
+   ],
+   "properties": {
+    "total_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "available_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "used_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "free_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "cached_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "shmem_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "swap_total_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "swap_free_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  },
+  "host_cpu": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "count",
+    "usable",
+    "load_1m",
+    "load_5m",
+    "load_15m",
+    "unreadable"
+   ],
+   "properties": {
+    "count": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "usable": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "load_1m": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "load_5m": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "load_15m": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  },
+  "process": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "pid",
+    "name",
+    "rss_bytes",
+    "rss_anon_bytes",
+    "rss_file_bytes",
+    "rss_shmem_bytes",
+    "unreadable"
+   ],
+   "properties": {
+    "pid": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "name": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "rss_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "rss_anon_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "rss_file_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "rss_shmem_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  },
+  "container": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "cgroup_version",
+    "memory_limit_bytes",
+    "memory_used_bytes",
+    "memory_peak_bytes",
+    "memory_anon_bytes",
+    "memory_file_bytes",
+    "memory_shmem_bytes",
+    "cpu_limit_cores",
+    "cpu_cores_used",
+    "unreadable"
+   ],
+   "properties": {
+    "cgroup_version": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "memory_limit_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "memory_used_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "memory_peak_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "memory_anon_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "memory_file_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "memory_shmem_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "cpu_limit_cores": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "cpu_cores_used": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  },
+  "device": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "index",
+    "minor_number",
+    "name",
+    "uuid",
+    "pci_bus_id",
+    "persistence_mode",
+    "compute_mode",
+    "mig_mode",
+    "performance_state",
+    "utilization_gpu_percent",
+    "utilization_memory_percent",
+    "memory_total_bytes",
+    "memory_reserved_bytes",
+    "memory_used_bytes",
+    "memory_free_bytes",
+    "temperature_c",
+    "memory_temperature_c",
+    "temperature_slowdown_c",
+    "temperature_shutdown_c",
+    "temperature_max_operating_c",
+    "memory_temperature_max_operating_c",
+    "power_draw_watts",
+    "power_limit_watts",
+    "fan_speed_percent",
+    "clock_graphics_mhz",
+    "clock_sm_mhz",
+    "clock_memory_mhz",
+    "clock_graphics_max_mhz",
+    "clock_sm_max_mhz",
+    "clock_memory_max_mhz",
+    "clock_event_reasons",
+    "ecc_errors_uncorrected_volatile",
+    "processes",
+    "unreadable"
+   ],
+   "properties": {
+    "index": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "minor_number": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "name": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "uuid": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "pci_bus_id": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "persistence_mode": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "compute_mode": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "mig_mode": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "performance_state": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "utilization_gpu_percent": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "utilization_memory_percent": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "memory_total_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "memory_reserved_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "memory_used_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "memory_free_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "temperature_c": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "memory_temperature_c": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "temperature_slowdown_c": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "temperature_shutdown_c": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "temperature_max_operating_c": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "memory_temperature_max_operating_c": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "power_draw_watts": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "power_limit_watts": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "fan_speed_percent": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "clock_graphics_mhz": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "clock_sm_mhz": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "clock_memory_mhz": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "clock_graphics_max_mhz": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "clock_sm_max_mhz": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "clock_memory_max_mhz": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "clock_event_reasons": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "type": "string"
+     }
+    },
+    "ecc_errors_uncorrected_volatile": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "processes": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "$ref": "#/$defs/gpu_process"
+     }
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  },
+  "gpus": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "visible_devices",
+    "driver_version",
+    "cuda_driver_version",
+    "nvml_version",
+    "count",
+    "devices",
+    "unreadable"
+   ],
+   "properties": {
+    "visible_devices": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "driver_version": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "cuda_driver_version": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "nvml_version": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "count": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "devices": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "$ref": "#/$defs/device"
+     }
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  },
+  "host": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "uptime_seconds",
+    "memory",
+    "cpu",
+    "temperatures",
+    "storage",
+    "unreadable"
+   ],
+   "properties": {
+    "uptime_seconds": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "memory": {
+     "oneOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/$defs/host_memory"
+      }
+     ]
+    },
+    "cpu": {
+     "oneOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/$defs/host_cpu"
+      }
+     ]
+    },
+    "temperatures": {
+     "oneOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/$defs/temperatures"
+      }
+     ]
+    },
+    "storage": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "$ref": "#/$defs/filesystem"
+     }
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  },
+  "filesystem": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "role",
+    "path",
+    "total_bytes",
+    "free_bytes",
+    "used_bytes",
+    "unreadable"
+   ],
+   "properties": {
+    "role": {
+     "type": "string",
+     "enum": [
+      "model",
+      "cache",
+      "shm"
+     ]
+    },
+    "path": {
+     "type": "string"
+    },
+    "total_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "free_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "used_bytes": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  },
+  "readings_server": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "pid",
+    "started_at",
+    "processes",
+    "container",
+    "unreadable"
+   ],
+   "properties": {
+    "pid": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "started_at": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "processes": {
+     "type": [
+      "array",
+      "null"
+     ],
+     "items": {
+      "$ref": "#/$defs/process"
+     }
+    },
+    "container": {
+     "oneOf": [
+      {
+       "type": "null"
+      },
+      {
+       "$ref": "#/$defs/container"
+      }
+     ]
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  },
+  "serving": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": [
+    "requests_running",
+    "requests_waiting",
+    "kv_cache_usage_fraction",
+    "prompt_tokens_total",
+    "prompt_tokens_cached_total",
+    "generation_tokens_total",
+    "requests_finished_total",
+    "preemptions_total",
+    "prompt_tokens_per_second",
+    "generation_tokens_per_second",
+    "unreadable"
+   ],
+   "properties": {
+    "requests_running": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "requests_waiting": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "kv_cache_usage_fraction": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "prompt_tokens_total": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "prompt_tokens_cached_total": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "generation_tokens_total": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "requests_finished_total": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "preemptions_total": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "prompt_tokens_per_second": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "generation_tokens_per_second": {
+     "type": [
+      "number",
+      "null"
+     ]
+    },
+    "unreadable": {
+     "$ref": "#/$defs/reasons"
+    }
+   }
+  }
+ }
+}

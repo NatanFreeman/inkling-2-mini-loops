@@ -1,0 +1,96 @@
+diff --git a/vllm/entrypoints/openai/responses/protocol.py b/vllm/entrypoints/openai/responses/protocol.py
+--- a/vllm/entrypoints/openai/responses/protocol.py
++++ b/vllm/entrypoints/openai/responses/protocol.py
+@@ -330,6 +330,34 @@ def _called_names(tools: list[Any]) -> set[str]:
+     return names
+ 
+ 
++def _repeated_called_name(tools: list[Any]) -> str | None:
++    """The first name the model would call two of `tools` by, or None."""
++    from vllm.tool_parsers.utils import flat_namespace_tool_name
++
++    seen: set[str] = set()
++    for tool in tools:
++        name = _tool_field(tool, "name")
++        if not isinstance(name, str):
++            continue
++        if _tool_field(tool, "type") == "namespace":
++            members = _tool_field(tool, "tools") or []
++            called = [
++                flat_namespace_tool_name(name, m_name)
++                for member in members
++                if _tool_field(member, "type") in ("function", "custom")
++                and isinstance(m_name := _tool_field(member, "name"), str)
++            ]
++        elif _tool_field(tool, "type") in ("function", "custom"):
++            called = [name]
++        else:
++            continue
++        for called_name in called:
++            if called_name in seen:
++                return called_name
++            seen.add(called_name)
++    return None
++
++
+ def _undeclared_tools(tools: list[Any], loaded: list[Any]) -> list[Any]:
+     """The tools in `loaded` that `tools` does not declare yet.
+ 
+@@ -1203,6 +1231,23 @@ class ResponsesRequest(OpenAIBaseModel):
+                 )
+         return data
+ 
++    @model_validator(mode="before")
++    @classmethod
++    def check_one_recipient_per_tool(cls, data):
++        """Every tool the model is shown has a name of its own (the reference's
++        patch 97): a function named `a__b` and the function `b` of the
++        namespace `a` would both reach the model as `a__b`, and a call to it
++        could not be read back as either. Refused, never renamed or merged."""
++        if isinstance(data, dict) and isinstance(data.get("tools"), list):
++            duplicate = _repeated_called_name(data["tools"])
++            if duplicate is not None:
++                raise VLLMValidationError(
++                    "Two tools in 'tools' reach the model under one name "
++                    f"({duplicate!r}): give each its own name.",
++                    parameter="tools",
++                )
++        return data
++
+     @model_validator(mode="before")
+     @classmethod
+     def check_tool_usage(cls, data):
+diff --git a/vllm/parser/inkling.py b/vllm/parser/inkling.py
+--- a/vllm/parser/inkling.py
++++ b/vllm/parser/inkling.py
+@@ -70,6 +70,7 @@ from vllm.renderers.inkling_encoding import (
+     continuation_prefix,
+ )
+ from vllm.sampling_params import StructuredOutputsParams
++from vllm.tool_parsers.utils import find_tool_name
+ from vllm.v1.token_buffer import rfind_tokens
+ 
+ if TYPE_CHECKING:
+@@ -358,6 +359,22 @@ class InklingParser(ParserEngine):
+         vocab = self.vocab
+         self._is_inkling2 = CONTENT_XML in vocab and CONTENT_AUDIO_INPUT not in vocab
+ 
++    def _accept_tool_name(self, name: str) -> bool:
++        """A call is to one tool the request declared (the reference's patch
++        97): a name no declared tool has is an unreadable call, a
++        GenerationError the client retries, never a call returned as if it
++        were valid or silently dropped (D26). The error never repeats the
++        name."""
++        if not name:
++            return False
++        if self._tools and not find_tool_name(self._tools, name):
++            from vllm.exceptions import GenerationError
++
++            raise GenerationError(
++                "the model called a tool the request does not declare: ask again"
++            )
++        return True
++
+     def adjust_request(
+         self, request: ChatCompletionRequest | ResponsesRequest
+     ) -> ChatCompletionRequest | ResponsesRequest:

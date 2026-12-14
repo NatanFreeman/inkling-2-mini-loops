@@ -1,0 +1,70 @@
+diff --git a/vllm/entrypoints/cli/inkling_serve.py b/vllm/entrypoints/cli/inkling_serve.py
+--- a/vllm/entrypoints/cli/inkling_serve.py
++++ b/vllm/entrypoints/cli/inkling_serve.py
+@@ -283,6 +283,7 @@ def args_for(plan: Plan, port: str, host: str, cert: str, key: str) -> list[str]
+         "--limit-mm-per-prompt", json.dumps({"image": IMAGES_PER_REQUEST, "video": 0, "audio": 0}),
+         "--mm-processor-cache-gb", "1",
+         "--enable-prompt-tokens-details",
++        "--sse-keep-alive-interval", str(SSE_KEEP_ALIVE_SECONDS),
+         "--structured-outputs-config", json.dumps({"backend": "xgrammar"}),
+         "--gpu-memory-utilization", str(plan.gpu_memory_utilization),
+         "--max-num-seqs", str(plan.max_num_seqs),
+diff --git a/vllm/entrypoints/serve/utils/sse_keep_alive.py b/vllm/entrypoints/serve/utils/sse_keep_alive.py
+--- a/vllm/entrypoints/serve/utils/sse_keep_alive.py
++++ b/vllm/entrypoints/serve/utils/sse_keep_alive.py
+@@ -13,10 +13,26 @@ count as bytes for proxy read-timeout logic.
+ 
+ import asyncio
+ import contextlib
++import time
+ from collections.abc import AsyncGenerator
+ 
+ SSE_KEEP_ALIVE_COMMENT = ": keep-alive\n\n"
+ 
++# A keep-alive is sent only while the engine is alive (D27; the reference's patch 16): its last output, any
++# request's, is younger than ENGINE_LIVE_SECONDS. A waiting stream stays audible through a queue, a prefill or a
++# preemption; a hung engine's streams fall silent, so their clients give up and are served elsewhere.
++ENGINE_LIVE_SECONDS = 60.0
++_engine_last_output = [time.monotonic()]
++
++
++def note_engine_output() -> None:
++    """Called by the engine client each time the engine core's outputs arrive."""
++    _engine_last_output[0] = time.monotonic()
++
++
++def engine_live() -> bool:
++    return time.monotonic() - _engine_last_output[0] < ENGINE_LIVE_SECONDS
++
+ 
+ def with_sse_keep_alive(
+     generator: AsyncGenerator[str, None],
+@@ -46,7 +62,8 @@ async def _keep_alive_stream(
+         while True:
+             done, _ = await asyncio.wait({next_task}, timeout=interval)
+             if not done:
+-                yield SSE_KEEP_ALIVE_COMMENT
++                if engine_live():
++                    yield SSE_KEEP_ALIVE_COMMENT
+                 continue
+             try:
+                 chunk = next_task.result()
+diff --git a/vllm/v1/engine/async_llm.py b/vllm/v1/engine/async_llm.py
+--- a/vllm/v1/engine/async_llm.py
++++ b/vllm/v1/engine/async_llm.py
+@@ -10,6 +10,7 @@ from typing import Any
+ 
+ import vllm.envs as envs
+ from vllm import TokensPrompt
++from vllm.entrypoints.serve.utils.sse_keep_alive import note_engine_output
+ from vllm.config import VllmConfig
+ from vllm.config.kv_events import KVEventsConfig
+ from vllm.config.profiler import (
+@@ -905,6 +906,7 @@ class AsyncLLM(EngineClient):
+                 while True:
+                     # 1) Pull EngineCoreOutputs from the EngineCore.
+                     outputs = await engine_core.get_output_async()
++                    note_engine_output()  # the keep-alives' liveness (D27)
+                     num_outputs = len(outputs.outputs)
+ 
+                     iteration_stats = (

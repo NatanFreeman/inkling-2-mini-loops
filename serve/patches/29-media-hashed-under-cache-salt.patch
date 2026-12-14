@@ -1,0 +1,83 @@
+diff --git a/vllm/multimodal/processing/inputs.py b/vllm/multimodal/processing/inputs.py
+--- a/vllm/multimodal/processing/inputs.py
++++ b/vllm/multimodal/processing/inputs.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import secrets
+ from collections.abc import Mapping
+ from dataclasses import dataclass, field
+ 
+@@ -39,6 +40,17 @@ class ProcessorInputs:
+     media_io_kwargs: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
+ 
+     cache: BaseMultiModalProcessorCache | None = None
++    # The request's cache_salt (D45; the reference's patches 25 and 76): it joins
++    # every media item's hash, so the processor cache, the encoder cache and the
++    # block hashes of media are per salt, and a fast answer never tells one caller
++    # that another sent the same picture. A call with no salt (or an empty one)
++    # gets one nobody else has, as an unsalted generation does (D19).
++    cache_salt: str | None = None
++
++    def _salt(self) -> str:
++        if not self.cache_salt:
++            self.cache_salt = "own:" + secrets.token_hex(16)
++        return self.cache_salt
+ 
+     def get_mm_hashes(
+         self,
+@@ -81,6 +93,7 @@ class ProcessorInputs:
+                 "mm_processor_kwargs": mm_processor_kwargs,
+             }
+             hash_factors = {key: value for key, value in hash_factors.items() if value}
++            hash_factors["cache_salt"] = self._salt()
+             has_hash_factors = bool(hash_factors)
+ 
+             uuid_items = (
+diff --git a/vllm/multimodal/processing/processor.py b/vllm/multimodal/processing/processor.py
+--- a/vllm/multimodal/processing/processor.py
++++ b/vllm/multimodal/processing/processor.py
+@@ -2010,6 +2010,7 @@ class EncDecMultiModalProcessor(BaseMultiModalProcessor[_I]):
+             hf_processor_mm_kwargs=inputs.hf_processor_mm_kwargs,
+             media_io_kwargs=inputs.media_io_kwargs,
+             cache=inputs.cache,
++            cache_salt=inputs.cache_salt,
+         )
+ 
+         encoder_inputs = super().apply(encoder_processor_inputs, timing_ctx)
+diff --git a/vllm/renderers/base.py b/vllm/renderers/base.py
+--- a/vllm/renderers/base.py
++++ b/vllm/renderers/base.py
+@@ -1040,6 +1040,7 @@ class BaseRenderer(ABC, Generic[_T]):
+         media_io_kwargs: Mapping[str, Mapping[str, object]] | None = None,
+         *,
+         skip_mm_cache: bool = False,
++        cache_salt: str | None = None,
+     ) -> "MultiModalInput":
+         self._drain_mm_cache_invalidations()
+         mm_processor = self.get_mm_processor()
+@@ -1064,6 +1065,8 @@ class BaseRenderer(ABC, Generic[_T]):
+                 if skip_mm_cache
+                 else self._mm_processor_cache
+             ),
++            # Media hashed under the request's salt (D45).
++            cache_salt=cache_salt,
+         )
+         mm_timing_ctx = self._mm_timing_registry.get(mm_req_id)
+ 
+@@ -1094,6 +1097,7 @@ class BaseRenderer(ABC, Generic[_T]):
+                 mm_uuids=prompt.get("multi_modal_uuids"),
+                 media_io_kwargs=prompt.get("media_io_kwargs"),
+                 skip_mm_cache=skip_mm_cache,
++                cache_salt=prompt.get("cache_salt"),
+             )
+         else:
+             engine_input = tokens_input(prompt_token_ids)
+@@ -1166,6 +1170,7 @@ class BaseRenderer(ABC, Generic[_T]):
+                 mm_uuids=prompt.get("multi_modal_uuids"),
+                 media_io_kwargs=prompt.get("media_io_kwargs"),
+                 skip_mm_cache=skip_mm_cache,
++                cache_salt=prompt.get("cache_salt"),
+             )
+         else:
+             engine_input = tokens_input(prompt_token_ids)

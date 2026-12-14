@@ -1,0 +1,40 @@
+diff --git a/vllm/v1/core/sched/load_balancer_stats.py b/vllm/v1/core/sched/load_balancer_stats.py
+--- a/vllm/v1/core/sched/load_balancer_stats.py
++++ b/vllm/v1/core/sched/load_balancer_stats.py
+@@ -30,7 +30,8 @@ from __future__ import annotations
+ import time
+ from typing import TYPE_CHECKING, Any
+ 
+-from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
++from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
++from vllm.utils.math_utils import cdiv as _main_cdiv
+ from vllm.v1.request import RequestStatus
+ 
+ if TYPE_CHECKING:
+@@ -62,18 +63,19 @@ class Geometry:
+         self.full_ids: dict[int, int] = {}
+         self.window_ids: dict[int, tuple[int, int]] = {}
+         for gid, (group, manager) in enumerate(zip(groups, managers)):
+-            spec = group.kv_cache_spec
+-            if isinstance(spec, SlidingWindowSpec):
+-                windows.append((int(spec.sliding_window), int(manager.block_size)))
+-                need = manager._contiguous_blocks_for_hit(
+-                    window_size=manager.sliding_window, block_size=manager.block_size, use_eagle=manager.use_eagle)
++            # vLLM main names a group's kind by its manager (SlidingWindowManager.Params holds the window).
++            if isinstance(manager, SlidingWindowManager):
++                window = int(manager.manager_config.params.sliding_window)
++                windows.append((window, int(manager.block_size)))
++                # As SlidingWindowManager.find_longest_cache_hit counts a hit's window on vLLM main.
++                need = _main_cdiv(window - 1, manager.block_size)
+                 self.window_ids[gid] = (int(manager.block_size), int(need))
+-            elif isinstance(spec, FullAttentionSpec):
++            elif isinstance(manager, FullAttentionManager):
+                 self.full_groups += 1
+                 full_sizes.add(int(manager.block_size))
+                 self.full_ids[gid] = int(manager.block_size)
+             else:
+-                raise RuntimeError(f"a KV cache group the statistics cannot count: {type(spec).__name__}")
++                raise RuntimeError(f"a KV cache group the statistics cannot count: {type(manager).__name__}")
+         if len(full_sizes) != 1:
+             raise RuntimeError(f"full-attention groups of several block sizes: {sorted(full_sizes)}")
+         (self.block_size,) = full_sizes

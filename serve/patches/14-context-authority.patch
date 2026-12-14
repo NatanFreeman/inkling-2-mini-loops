@@ -1,0 +1,153 @@
+diff --git a/vllm/entrypoints/serve/engine/protocol.py b/vllm/entrypoints/serve/engine/protocol.py
+--- a/vllm/entrypoints/serve/engine/protocol.py
++++ b/vllm/entrypoints/serve/engine/protocol.py
+@@ -81,6 +81,8 @@ class ErrorInfo(OpenAIBaseModel):
+     type: str
+     param: str | None = None
+     code: int
++    # A context refusal's counts (D28): prompt_tokens, window, requested_output_tokens, count_is_exact.
++    context_length: dict | None = None
+ 
+ 
+ class ErrorResponse(OpenAIBaseModel):
+diff --git a/vllm/entrypoints/serve/exception_handling/error_response.py b/vllm/entrypoints/serve/exception_handling/error_response.py
+--- a/vllm/entrypoints/serve/exception_handling/error_response.py
++++ b/vllm/entrypoints/serve/exception_handling/error_response.py
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++import dataclasses
+ from http import HTTPStatus
+ 
+ from vllm.exceptions import GenerationError, RetryableRequestError
+@@ -95,11 +96,13 @@ def create_error_response(
+             status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+             param = None
+ 
++    context_length = getattr(exc, "context_length", None)
+     return ErrorResponse(
+         error=ErrorInfo(
+             message=sanitize_message(message),
+             type=err_type,
+             code=status_code.value,
+             param=param,
++            context_length=None if context_length is None else dataclasses.asdict(context_length),
+         )
+     )
+diff --git a/vllm/exceptions.py b/vllm/exceptions.py
+--- a/vllm/exceptions.py
++++ b/vllm/exceptions.py
+@@ -3,6 +3,7 @@
+ 
+ """Custom exceptions for vLLM."""
+ 
++from dataclasses import dataclass
+ from http import HTTPStatus
+ from typing import Any
+ 
+@@ -25,6 +26,17 @@ class VLLMServerError(VLLMError):
+     """Base class for errors caused by the server (5xx)."""
+ 
+ 
++@dataclass(frozen=True)
++class ContextLengthInfo:
++    """What a context refusal rests on (D28): the prompt's tokens (a lower bound where `count_is_exact` is false),
++    the window, and the output the request asked for (None: unset)."""
++
++    prompt_tokens: int
++    window: int
++    requested_output_tokens: int | None
++    count_is_exact: bool
++
++
+ class VLLMValidationError(VLLMClientError):
+     """vLLM-specific validation error for request validation failures.
+ 
+@@ -41,10 +53,12 @@ class VLLMValidationError(VLLMClientError):
+         *,
+         parameter: str | None = None,
+         value: Any = None,
++        context_length: ContextLengthInfo | None = None,
+     ) -> None:
+         super().__init__(message)
+         self.parameter = parameter
+         self.value = value
++        self.context_length = context_length
+ 
+     def __str__(self):
+         base = super().__str__()
+diff --git a/vllm/renderers/params.py b/vllm/renderers/params.py
+--- a/vllm/renderers/params.py
++++ b/vllm/renderers/params.py
+@@ -4,7 +4,7 @@ from dataclasses import dataclass, field, replace
+ from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
+ 
+ import vllm.envs as envs
+-from vllm.exceptions import VLLMValidationError
++from vllm.exceptions import ContextLengthInfo, VLLMValidationError
+ from vllm.inputs import EmbedsPrompt, TextPrompt, TokensPrompt
+ from vllm.logger import init_logger
+ from vllm.multimodal.media.connector import merge_media_io_kwargs
+@@ -564,25 +564,56 @@ class TokenizeParams:
+         return tokens[truncation]
+ 
+     def _token_len_check(self, tokenizer: TokenizerLike | None, tokens: _S) -> _S:
+-        """Apply length checks to prompt tokens if necessary."""
++        """Apply length checks to prompt tokens if necessary. A prompt over the window is refused, and so is a
++        generation request's prompt that fills it, leaving no token for the reply (P < W, D28); each refusal
++        carries its counts (`context_length`)."""
+         max_input_tokens = self.max_input_tokens
+         if max_input_tokens is None:
+             return tokens
+ 
+-        if len(tokens) > max_input_tokens:
+-            token_count = len(tokens)
++        token_count = len(tokens)
++        fills = self.max_output_tokens != 0 and token_count == max_input_tokens
++        asked = self.max_output_tokens
++        if (asked and token_count <= max_input_tokens and self.max_total_tokens is not None
++                and token_count + asked > self.max_total_tokens):
++            # An explicit output allowance must fit beside the prompt: it is the request's, never cut (D28).
++            raise VLLMValidationError(
++                f"This model's maximum context length is {self.max_total_tokens} tokens. However, you requested "
++                f"{asked} output tokens and your prompt contains {token_count} input tokens, for a total of "
++                f"{token_count + asked} tokens. Please reduce the length of the input prompt or the number of "
++                f"requested output tokens.",
++                parameter="max_tokens",
++                value=asked,
++                context_length=ContextLengthInfo(
++                    prompt_tokens=token_count,
++                    window=int(self.max_total_tokens),
++                    requested_output_tokens=asked,
++                    count_is_exact=True,
++                ),
++            )
++        if token_count > max_input_tokens or fills:
+             # The tokenizer may have truncated the prompt to
+             # max_input_tokens + 1 (see get_encode_kwargs), so the
+             # actual prompt length could be larger.
+-            qualifier = "at least " if token_count == max_input_tokens + 1 else ""
++            exact = token_count != max_input_tokens + 1
++            qualifier = "" if exact else "at least "
++            detail = (
++                "which leaves no token for the reply" if fills
++                else "which exceeds this limit even without any output tokens"
++            )
+             raise VLLMValidationError(
+                 f"This model's maximum context length is "
+                 f"{self.max_total_tokens} tokens. However, your prompt "
+-                f"contains {qualifier}{token_count} input tokens, which "
+-                f"exceeds this limit even without any output tokens. "
++                f"contains {qualifier}{token_count} input tokens, {detail}. "
+                 f"Please reduce the length of the input prompt.",
+                 parameter="input_tokens",
+                 value=token_count,
++                context_length=ContextLengthInfo(
++                    prompt_tokens=token_count,
++                    window=int(self.max_total_tokens),
++                    requested_output_tokens=self.max_output_tokens or None,
++                    count_is_exact=exact,
++                ),
+             )
+ 
+         return tokens

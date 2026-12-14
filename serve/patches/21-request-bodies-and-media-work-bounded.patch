@@ -1,0 +1,328 @@
+diff --git a/vllm/entrypoints/launchers/app.py b/vllm/entrypoints/launchers/app.py
+--- a/vllm/entrypoints/launchers/app.py
++++ b/vllm/entrypoints/launchers/app.py
+@@ -52,5 +52,11 @@ def build_app(
+ 
+     init_exception_handler(app)
+     init_entrypoints_middleware(args, app, supported_tasks)
++    # Outside vLLM's own middleware, so that the bytes of a body are counted
++    # before any of them (or a route) reads one (D35,
++    # vllm/entrypoints/serve/utils/request_bounds.py).
++    from vllm.entrypoints.serve.utils.request_bounds import RequestBodyBounds
++
++    app.add_middleware(RequestBodyBounds)
+     app = sagemaker_standards_bootstrap(app)
+     return app
+diff --git a/vllm/entrypoints/serve/utils/request_bounds.py b/vllm/entrypoints/serve/utils/request_bounds.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/entrypoints/serve/utils/request_bounds.py
+@@ -0,0 +1,147 @@
++# SPDX-License-Identifier: Apache-2.0
++"""What one caller's request may hold in this server's memory, and what all of them may hold at once (D35; the
++reference's patch 80, with Inkling-2-Mini's numbers).
++
++The server takes its requests from a load balancer, and from any program that reaches it: whatever one of them sends,
++the others' streams stay up. The body of a request is read whole before the route sees it, and it is held, with the
++text parsed from it, for as long as the answer is made; a body with no end would be held until the container's memory
++is gone, and every stream with it (on the B200, the 256 GiB CPU tier's lines among them). So the bytes are counted as
++they arrive, never trusted from a header alone:
++
++- one request's body is at most BODY_BYTES_MAX: what a request of the whole window can be (its 131,072 tokens as text,
++  and as images, each as a caller sends it). Over it the answer is 413, from the first byte past it (or from the
++  header that says so, before any is read), and nothing was read further;
++- the bodies of the requests in flight, all together, are at most IN_FLIGHT_BYTES_MAX (two such requests). Past it the
++  answer is 503, as the engine's own queue gives where it is full (the load balancer tries another server).
++
++No request the window allows is refused by either number, and a refusal here ends nothing else: the other requests'
++bytes are not touched, and the bytes of the refused one are given back at once.
++
++Removed when the server's memory is no longer shared by the bodies of its requests, or when vLLM's own server bounds
++a body and the bytes of all in flight, to these numbers or wider.
++"""
++
++from __future__ import annotations
++
++from http import HTTPStatus
++from typing import Any
++
++from starlette.responses import JSONResponse
++
++from vllm.entrypoints.cli.inkling_serve import CONTEXT, IMAGES_PER_REQUEST
++from vllm.entrypoints.serve.exception_handling.error_response import create_error_response
++from vllm.exceptions import GracefulHTTPError, QueueOverflowError
++
++# Text. The longest token of Inkling-2-Mini's vocabulary, in bytes (46, of its 200,058 tokens: `tiktoken/tokenizer.model`
++# read whole, evidence.md), and the most bytes JSON spends on one byte of text (a character written as \u00XX): so the
++# text of a whole window, whatever it says, with room for the JSON around it (a message's own words render as tokens).
++LONGEST_TOKEN_BYTES = 46
++JSON_BYTES_PER_BYTE = 6
++TEXT_BYTES = CONTEXT * LONGEST_TOKEN_BYTES * JSON_BYTES_PER_BYTE
++
++# Images. Inkling's processor does not resize: an image is padded to a 40-pixel grid and is one token a cell
++# (vllm/models/inkling2/processing.py), so the images of one request hold at most PIXELS_PER_TOKEN pixels a token of the
++# window, however they are cut. A lossless format may spend on noise what the pixels are, so a pixel is allowed as
++# many bytes as a common lossless file makes it: 8 (16 bits for each of four channels), and 1/64 more for a container's
++# own rows and blocks; base64 spends 4 bytes for 3; and each image a fixed IMAGE_FILE_BYTES more for its headers and
++# its data URL's prefix (a 1-pixel image is a token too).
++PIXELS_PER_TOKEN = 40 * 40
++PIXEL_BYTES = 8
++CONTAINER_NUMERATOR, CONTAINER_DENOMINATOR = 65, 64
++BASE64_BYTES, BASE64_PER = 4, 3
++IMAGE_FILE_BYTES = 4096
++WINDOW_PIXELS = CONTEXT * PIXELS_PER_TOKEN
++IMAGES_BYTES = (
++    -(-WINDOW_PIXELS * PIXEL_BYTES * CONTAINER_NUMERATOR // CONTAINER_DENOMINATOR * BASE64_BYTES // BASE64_PER)
++    + IMAGES_PER_REQUEST * IMAGE_FILE_BYTES
++)
++
++# A request is text and images sharing one window; the bound is both whole, so that no mix the window holds is over it.
++BODY_BYTES_MAX = TEXT_BYTES + IMAGES_BYTES
++IN_FLIGHT_BYTES_MAX = 2 * BODY_BYTES_MAX
++
++
++def too_large(limit: int) -> GracefulHTTPError:
++    return GracefulHTTPError(
++        f"The request's body is over {limit:,} bytes, the most this server reads for one request: its {CONTEXT:,} "
++        f"tokens as text and as images (an image is a token for each 40-by-40 square of its pixels). Nothing was read "
++        "past that, and nothing was generated. Send fewer or smaller images, or less text, in a new request.",
++        HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
++    )
++
++
++class RequestBodyBounds:
++    """An ASGI middleware: the bytes of a request's body are counted as they arrive (see the module's text)."""
++
++    def __init__(self, app: Any, limit: int | None = None, budget: int | None = None) -> None:
++        self.app = app
++        self.limit = BODY_BYTES_MAX if limit is None else limit
++        self.budget = IN_FLIGHT_BYTES_MAX if budget is None else budget
++        # The bytes of the bodies of the requests that are being answered now, which one event loop counts (no lock).
++        self.held = 0
++
++    @staticmethod
++    def declared(scope: Any) -> int | None:
++        """The body's length as the request's header says it, or None where it says none or says what is no length."""
++        for name, value in scope.get("headers", ()):
++            if name == b"content-length":
++                return int(value) if value.isdigit() else None
++        return None
++
++    async def answer(self, error: Exception, scope: Any, receive: Any, send: Any) -> None:
++        reply = create_error_response(error)
++        # The body is not read on: the connection ends after this answer, so that what follows is never taken for a
++        # request.
++        await JSONResponse(reply.model_dump(), status_code=reply.error.code, headers={"Connection": "close"})(
++            scope, receive, send
++        )
++
++    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
++        if scope["type"] != "http":
++            await self.app(scope, receive, send)
++            return
++        declared = self.declared(scope)
++        if declared is not None and declared > self.limit:
++            await self.answer(too_large(self.limit), scope, receive, send)
++            return
++        if declared is not None and self.held + declared > self.budget:
++            await self.answer(QueueOverflowError(), scope, receive, send)
++            return
++        mine = 0
++        answered = False
++
++        async def counting() -> Any:
++            nonlocal mine, answered
++            message = await receive()
++            if message["type"] == "http.request" and not answered:
++                size = len(message.get("body", b""))
++                mine += size
++                self.held += size
++                error = too_large(self.limit) if mine > self.limit else (
++                    QueueOverflowError() if self.held > self.budget else None
++                )
++                if error is not None:
++                    # The answer goes out here, before the route can make one of its own (the web framework turns a
++                    # failure in reading a body into a 400 of its own), and what the route sends after it is dropped.
++                    answered = True
++                    await self.answer(error, scope, receive, send)
++                    raise _Refused
++            return message
++
++        async def sending(message: Any) -> None:
++            if not answered:
++                await send(message)
++
++        try:
++            await self.app(scope, counting, sending)
++        except Exception:
++            # What the route made of the failed read (a 400 of the web framework's) is dropped: the client was
++            # answered.
++            if not answered:
++                raise
++        finally:
++            self.held -= mine
++
++
++class _Refused(Exception):
++    """The body was refused and the refusal answered: what the route was reading ends here."""
+diff --git a/vllm/renderers/base.py b/vllm/renderers/base.py
+--- a/vllm/renderers/base.py
++++ b/vllm/renderers/base.py
+@@ -183,6 +183,14 @@ class BaseRenderer(ABC, Generic[_T]):
+         # MM preprocessing; must stay single-worker per #38418 (P0/P1 order).
+         self._mm_executor = ThreadPoolExecutor(max_workers=1)
+         self._resources.callback(self._mm_executor.shutdown, wait=False)
++        # The requests that decode and process media at once, and those that wait
++        # to, no more than the engine may hold in flight (vllm/renderers/media_gate.py).
++        from .media_gate import media_gate
++
++        scheduler_config = getattr(config, "scheduler_config", None)
++        self._media_gate = media_gate(
++            getattr(scheduler_config, "max_num_queued_reqs", None)
++        )
+ 
+         # Offload text tokenization, including the truncation probe of
+         # `_tokenize_text_prompt`, to the thread pool in one call (mirrors
+@@ -1584,6 +1592,36 @@ class BaseRenderer(ABC, Generic[_T]):
+         *,
+         prompt_extras: dict[str, Any] | None = None,
+         skip_mm_cache: bool = False,
++    ):
++        # A conversation that carries media waits its turn before any image is
++        # decoded; one that carries none goes straight on (D35).
++        from .media_gate import carries_media
++
++        if any(carries_media(conversation) for conversation in conversations):
++            async with self._media_gate():
++                return await self._render_chat_async(
++                    conversations,
++                    chat_params,
++                    tok_params,
++                    prompt_extras=prompt_extras,
++                    skip_mm_cache=skip_mm_cache,
++                )
++        return await self._render_chat_async(
++            conversations,
++            chat_params,
++            tok_params,
++            prompt_extras=prompt_extras,
++            skip_mm_cache=skip_mm_cache,
++        )
++
++    async def _render_chat_async(
++        self,
++        conversations: Sequence[list["ChatCompletionMessageParam"]],
++        chat_params: ChatParams,
++        tok_params: TokenizeParams | None = None,
++        *,
++        prompt_extras: dict[str, Any] | None = None,
++        skip_mm_cache: bool = False,
+     ):
+         arrival_time = time.time()
+ 
+diff --git a/vllm/renderers/media_gate.py b/vllm/renderers/media_gate.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/renderers/media_gate.py
+@@ -0,0 +1,55 @@
++# SPDX-License-Identifier: Apache-2.0
++"""How many requests decode and process their images at once, and how many wait to (D35; the reference's patch 80).
++
++A request that carries images has them decoded and cut into Inkling's 40-pixel patches before the engine sees it: the
++pixels of one whole request (131,072 tokens of 1,600 pixels each, up to 256 images) are 629 MB decoded and 1.26 GB as
++the bf16 patches the processor makes, held for as long as it is processed. Only one request at a time is processed
++(the renderer's single multimodal thread), but a request waiting for it keeps its images decoded, so a caller that
++sends many requests at once, with images, fills the server's memory with the images of requests that wait: and every
++stream the server holds goes with it. The engine's own queue limit does not see them: it counts only requests the
++engine has taken.
++
++A request that carries media passes this gate: SLOTS of them at a time decode and process, the rest wait their turn
++holding no decoded image, and where more are waiting than the engine may hold in flight (--max-num-queued-reqs, the
++plan's) the request is answered 503, as the engine's own queue answers where it is full. One request of the whole
++window is one request: it waits for no one when the server is quiet. A request with no media never passes the gate.
++A count of tokens (/tokenize, /v1/messages/count_tokens) renders as a generation does, and passes it alike.
++
++Removed when vLLM bounds the requests that are preprocessing media (not only those the engine holds), or when the
++images are decoded after the engine takes the request.
++"""
++
++from __future__ import annotations
++
++from collections.abc import Iterable, Mapping
++from typing import Any
++
++from vllm.utils.bounded_gate import BoundedGate
++
++# Requests that decode and process media at once: one processing (the renderer's single multimodal thread) and one decoding
++# behind it, which is the overlap a pipeline of two gives.
++SLOTS = 2
++
++# The content parts that are plain text. A part of any other type, or of none this list knows, is taken for media: a request
++# is never let past the gate for a part the gate does not know.
++TEXT_PARTS = frozenset({"text", "input_text", "output_text", "refusal"})
++
++
++def carries_media(messages: Iterable[Mapping[str, Any]]) -> bool:
++    """Whether any message of a conversation has a content part that is not plain text."""
++    for message in messages:
++        content = message.get("content") if isinstance(message, Mapping) else None
++        if isinstance(content, Mapping):
++            content = [content]
++        if isinstance(content, (list, tuple)):
++            for part in content:
++                if isinstance(part, str):
++                    continue
++                if not isinstance(part, Mapping) or part.get("type") not in TEXT_PARTS:
++                    return True
++    return False
++
++
++def media_gate(waiting: int | None) -> BoundedGate:
++    """The gate of a renderer: SLOTS at a time, and `waiting` more (the engine's in-flight bound, where it has one)."""
++    return BoundedGate(SLOTS, waiting)
+diff --git a/vllm/utils/bounded_gate.py b/vllm/utils/bounded_gate.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/utils/bounded_gate.py
+@@ -0,0 +1,41 @@
++# SPDX-License-Identifier: Apache-2.0
++"""A place where only so many at a time go through, so many more wait, and the next is told the server is busy (D35; the reference's patch 80).
++
++The API server answers every request on one event loop, and the work some requests ask for (decoding their images, reading back
++an answer's frames) takes memory or a thread's time that a crowd of them cannot all have at once. A gate lets SLOTS of them
++work at a time; WAITING more wait their turn, holding nothing but what they already hold; where more than that are inside, the
++request is refused with the 503 the engine's own queue gives where it is full (the load balancer tries another server). A
++holder that ends however it ends, a cancelled one (its client went) included, gives its place back at once.
++
++Removed where vLLM bounds that work itself.
++"""
++
++from __future__ import annotations
++
++import asyncio
++from contextlib import asynccontextmanager
++
++from vllm.exceptions import QueueOverflowError
++
++
++class BoundedGate:
++    def __init__(self, slots: int, waiting: int | None = None) -> None:
++        self.slots = slots
++        self.waiting = waiting  # None: any number may wait
++        self._free = asyncio.Semaphore(slots)
++        self._inside = 0  # holding a slot or waiting for one
++
++    @property
++    def inside(self) -> int:
++        return self._inside
++
++    @asynccontextmanager
++    async def __call__(self):
++        if self.waiting is not None and self._inside >= self.slots + self.waiting:
++            raise QueueOverflowError()
++        self._inside += 1
++        try:
++            async with self._free:
++                yield
++        finally:
++            self._inside -= 1

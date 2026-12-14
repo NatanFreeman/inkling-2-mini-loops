@@ -1,0 +1,37 @@
+# DeepSWE's task images are built FROM public.ecr.aws/x8v8d7g8/mars-base (Debian 12). Their steps run here instead,
+# on the fat image with Pi 0.83.0 (D62), after this layer gives the fat image what mars-base provides and the fat
+# image lacks, at mars-base's versions and paths:
+#   pip and venv for the system Python 3.12 (the fat image has neither), Rust 1.93.1 under /opt/rustup and /opt/cargo
+#   (the fat image's is 1.75), pnpm 12.21.0 and yarn 1.22.22 (corepack stubs only, which need the internet), npm's
+#   git dependencies allowed (mars-base's npm 11.19.1 has allow-git=all; the fat image's npm 12.2.0 defaults to none,
+#   and a task whose packages name a git repository does not install: meriyah), and mars-base's environment.
+#   A task's Python is /opt/task-venv (first on PATH as python, python3 and pip), which holds
+#   mars-base's own Python packages at their versions (mars-base-python.txt) and none of the fat image's: with the fat
+#   image's packages visible (D62's first form) its pytest plugins (sugar, xdist, anyio, time-machine, hypothesis, dash,
+#   hydra, xonsh and more) loaded into every graded test run and hung some (D63). The fat image's Python tools keep
+#   their packages: their commands run /usr/bin/python3, as does `/usr/bin/python3` itself.
+ARG BASE=inkling-fat-pi:0.83.0
+FROM ${BASE}
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3.12-venv python3-pip \
+ && rm -rf /var/lib/apt/lists/*
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh \
+ && sh /tmp/rustup-init.sh -y --no-modify-path --profile default --default-toolchain 1.93.1 \
+ && rm /tmp/rustup-init.sh && /opt/cargo/bin/rustc --version | grep -q '^rustc 1.93.1 '
+RUN (corepack disable pnpm yarn || true) \
+ && npm install -g pnpm@12.21.0 yarn@1.22.22 \
+ && test "$(pnpm --version)" = 12.21.0 && test "$(yarn --version)" = 1.22.22
+RUN npm config set allow-git=all --location=global && test "$(npm config get allow-git)" = all
+COPY mars-base-python.txt /opt/mars-base-python.txt
+RUN python3 -m venv /opt/task-venv \
+ && /opt/task-venv/bin/python -m pip install -q --no-deps -r /opt/mars-base-python.txt \
+ && /opt/task-venv/bin/python -m pip check \
+ && test "$(/opt/task-venv/bin/python -m pip freeze --all | sort)" = "$(grep -v '^#' /opt/mars-base-python.txt | sort)" \
+ && ! /opt/task-venv/bin/python -c "import pytest" 2>/dev/null
+ENV PATH=/opt/task-venv/bin:/opt/cargo/bin:/opt/radare2/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    VIRTUAL_ENV=/opt/task-venv \
+    PIP_BREAK_SYSTEM_PACKAGES=1 PIPX_HOME=/opt/pipx PIPX_BIN_DIR=/usr/local/bin \
+    PYTHONUNBUFFERED=1 NODE_ENV=production LANG=C.UTF-8 LC_ALL=C.UTF-8
+WORKDIR /app
+CMD ["/bin/bash"]

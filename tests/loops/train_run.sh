@@ -1,0 +1,4 @@
+#!/bin/bash
+# usage: run.sh <name> <train_heads.py args...>   (as a user systemd unit; log in train/<name>.log)
+name=$1; shift
+exec docker run --rm --name "$name" --userns=host --user 1006:1006 --gpus device=0 --memory 48g --memory-swap 48g --shm-size 4g -e HOME=/tmp/h -e XDG_CACHE_HOME=/tmp/h -e TRITON_CACHE_DIR=/tmp/h/t -e TORCHINDUCTOR_CACHE_DIR=/tmp/h/i -e VLLM_CACHE_ROOT=/tmp/h/v -e HF_HUB_OFFLINE=1 -e PYTHONUNBUFFERED=1 -v $HOME/inkling/models:/models:ro -v $HOME/inkling/cache/ref-tf524:/ref:ro -v ${INKLING_REPO:-$HOME/inking-mini-good}:/repo:ro -v $HOME/inkling/data/loops:/data --entrypoint bash inkling-2-mini-vllm:a24a5cf80a7e954a -c "cd /repo/tests/loops && PYTHONPATH=/ref:/repo/tests/parity:/repo/tests/likelihood python3 train_heads.py $*" >> $HOME/inkling/data/loops/train/$name.log 2>&1

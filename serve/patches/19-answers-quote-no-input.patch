@@ -1,0 +1,317 @@
+diff --git a/vllm/entrypoints/serve/exception_handling/error_response.py b/vllm/entrypoints/serve/exception_handling/error_response.py
+--- a/vllm/entrypoints/serve/exception_handling/error_response.py
++++ b/vllm/entrypoints/serve/exception_handling/error_response.py
+@@ -23,6 +23,14 @@ def create_error_response(
+     if isinstance(message, Exception):
+         exc = message
+         message = str(exc)
++        from pydantic import ValidationError
++
++        if isinstance(exc, ValidationError):
++            # Its text quotes the input it refused: told as the request's own
++            # validation is, with nothing of the caller's (ref patch 65).
++            from .handlers.validation import describe_errors
++
++            message = describe_errors(exc.errors())
+         logger.debug(
+             "create_error_response called with %s: %s", type(exc).__name__, exc
+         )
+diff --git a/vllm/entrypoints/serve/exception_handling/handlers/validation.py b/vllm/entrypoints/serve/exception_handling/handlers/validation.py
+--- a/vllm/entrypoints/serve/exception_handling/handlers/validation.py
++++ b/vllm/entrypoints/serve/exception_handling/handlers/validation.py
+@@ -9,6 +9,7 @@ from fastapi.exceptions import RequestValidationError
+ from starlette.responses import JSONResponse
+ 
+ from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse
++from vllm.entrypoints.served_fields import schema_names
+ from vllm.exceptions import VLLMValidationError
+ from vllm.logger import init_logger
+ 
+@@ -82,43 +83,115 @@ _MAX_ERROR_CHARS = 1000
+ 
+ 
+ def _summarize_error_input(value: object) -> object:
+-    """A size-bounded stand-in for a validation error's `input` value.
++    """A stand-in for a validation error's `input` value that repeats nothing
++    the caller sent: its type (and its size, for what has one) says which value
++    failed.
+ 
+-    Containers are described rather than rendered: `repr()` of a large
+-    list materializes the whole string first, which is the cost this is
+-    meant to avoid.
++    No value is echoed, whatever it is (a prompt, a pattern, a name, a number
++    that may be a token of the prompt): an answer's body is read and kept by
++    whatever sits between the server and its caller. Containers are described
++    rather than rendered: `repr()` of a large list materializes the whole
++    string first, which is the cost this is meant to avoid.
+     """
+     if isinstance(value, str):
+-        if len(value) > _MAX_ERROR_INPUT_CHARS:
+-            return value[:_MAX_ERROR_INPUT_CHARS] + "...[truncated]"
+-        return value
++        return f"<str of {len(value)} characters>"
+     if isinstance(value, (bytes, bytearray)):
+         return f"<{type(value).__name__} of {len(value)} bytes>"
+     if isinstance(value, (list, tuple, set, frozenset, dict)):
+         return f"<{type(value).__name__} of {len(value)} items>"
++    return f"<{type(value).__name__}>"
++
++
++def _static_error_types() -> frozenset[str]:
++    """The error types of pydantic-core whose message is one fixed text (those that
++    need nothing in their context): a message that holds nothing of the input.
++    None known if pydantic-core cannot say, which tells every message by its type."""
+     try:
+-        text = str(value)
++        import typing
++
++        from pydantic_core import PydanticKnownError, core_schema
++
++        kinds = typing.get_args(core_schema.ErrorType)
+     except Exception:
+-        # e.g. an int past `sys.get_int_max_str_digits()`.
+-        return f"<{type(value).__name__}>"
+-    if len(text) > _MAX_ERROR_INPUT_CHARS:
+-        return text[:_MAX_ERROR_INPUT_CHARS] + "...[truncated]"
+-    return text
++        return frozenset()
++    static = set()
++    for kind in kinds:
++        try:
++            PydanticKnownError(kind)
++        except Exception:
++            continue
++        static.add(kind)
++    return frozenset(static)
++
++
++# The error types whose message is made of a schema's own bounds, patterns and expected values, never of the input: the
++# context of each is the field's definition. Every other type is told by its type alone: pydantic-core fills the message
++# of the rest with the parser's reason (value_error, assertion_error, json_invalid, a date's, a URL's), the tag the caller
++# sent (union_tag_invalid) or the validator's own text, which may hold what the caller wrote.
++_SCHEMA_MESSAGE_TYPES = frozenset(
++    {
++        "greater_than",
++        "greater_than_equal",
++        "less_than",
++        "less_than_equal",
++        "multiple_of",
++        "too_short",
++        "too_long",
++        "string_too_short",
++        "string_too_long",
++        "string_pattern_mismatch",
++        "bytes_too_short",
++        "bytes_too_long",
++        "literal_error",
++        "enum",
++        "model_type",
++        "dataclass_type",
++        "dataclass_exact_type",
++        "is_instance_of",
++        "is_subclass_of",
++        "union_tag_not_found",
++        "url_too_long",
++        "url_scheme",
++        "uuid_version",
++        "decimal_max_digits",
++        "decimal_max_places",
++        "decimal_whole_digits",
++        "timezone_offset",
++    }
++)
++_FIXED_MESSAGE_TYPES = _static_error_types() | _SCHEMA_MESSAGE_TYPES
++_TYPE_WORD_RE = re.compile(r"[a-z][a-z0-9_]{0,63}")
++
++
++def _error_message(err: dict) -> str:
++    """What a validation error says of itself, with nothing of the input: the
++    message of an error type that holds none (a refusal of this server's own: its
++    own words), else the type."""
++    kind = err.get("type")
++    kind = kind if isinstance(kind, str) and _TYPE_WORD_RE.fullmatch(kind) else "error"
++    refusal = err.get("ctx", {}).get("error") if isinstance(err.get("ctx"), dict) else None
++    if isinstance(refusal, VLLMValidationError):
++        return str(refusal)
++    message = err.get("msg")
++    if kind in _FIXED_MESSAGE_TYPES and isinstance(message, str):
++        return message
++    return f"Input is not valid ({kind})"
+ 
+ 
+ def _format_error(err: object) -> str:
+-    """Render one validation error, bounded in size."""
+-    if isinstance(err, dict):
+-        err = dict(err)
+-        if "input" in err:
+-            err["input"] = _summarize_error_input(err["input"])
+-        loc = err.get("loc")
+-        if isinstance(loc, (tuple, list)):
+-            # For a union-typed field pydantic spells every branch out in
+-            # `loc`, which is ~800 characters of type names per entry here.
+-            # `param` is already cleaned this way.
+-            err["loc"] = clean_loc_for_param(tuple(loc))
+-    text = str(err)
++    """Render one validation error, bounded in size and with nothing of the
++    caller's: its type, where it is (the schema's field names and indices, a
++    caller's own key as `<key>`) and a message that holds none of the input."""
++    if not isinstance(err, dict):
++        return "an error"
++    kind = err.get("type")
++    told = {
++        "type": kind if isinstance(kind, str) and _TYPE_WORD_RE.fullmatch(kind) else "error",
++        "loc": clean_loc_for_param(tuple(loc)) if isinstance(loc := err.get("loc"), (tuple, list)) else None,
++        "msg": _error_message(err),
++        "input": _summarize_error_input(err["input"]) if "input" in err else None,
++    }
++    text = str(told)
+     if len(text) > _MAX_ERROR_CHARS:
+         text = text[:_MAX_ERROR_CHARS] + "...[truncated]"
+     return text
+@@ -140,12 +213,44 @@ def clean_loc_for_param(loc: tuple) -> str:
+     E.g. ('body', 'function-wrap[__log_extra_fields__()]', 'prompt')
+     -> "body.prompt", not "body.function-wrap[__log_extra_fields__()].prompt".
+     """
+-    parts = [str(p) for p in loc if not _is_internal_loc_segment(str(p))]
++    parts = [_loc_word(p) for p in loc if not _is_internal_loc_segment(str(p))]
+     if not parts:
+-        return ".".join(str(p) for p in loc)
++        return ".".join(_loc_word(p) for p in loc)
+     return ".".join(parts)
+ 
+ 
++# Where FastAPI says a value came from: the first segment of an error's location.
++_REQUEST_PARTS = frozenset({"body", "query", "path", "header", "cookie"})
++
++
++def _loc_word(segment: object) -> str:
++    """One segment of where an error is: an index, where the value came from, or a
++    field's name when it is one of the names of this server's own schemas; any
++    other (a key of a mapping the caller wrote, a name that is no field's: a file's,
++    an id) is `<key>`."""
++    if isinstance(segment, int) and not isinstance(segment, bool):
++        return str(segment)
++    if isinstance(segment, str) and (segment in _REQUEST_PARTS or segment in schema_names()):
++        return segment
++    return "<key>"
++
++
++def describe_errors(errors: list) -> str:
++    """A failed validation's message, bounded, with nothing of the caller's input
++    (ref patch 65): for the request's own validation and for one raised later
++    (content parts are validated as the prompt is rendered)."""
++    if not errors:
++        return "Validation error"
++    count = len(errors)
++    label = "error" if count == 1 else "errors"
++    reported = errors[:_MAX_REPORTED_ERRORS]
++    message = f"{count} validation {label}:\n"
++    message += "".join(f"  {_format_error(err)}\n" for err in reported)
++    if count > len(reported):
++        message += f"  ...and {count - len(reported)} more {label}\n"
++    return message.rstrip()
++
++
+ async def validation_exception_handler(req: Request, exc: RequestValidationError):
+     if req.app.state.args.log_error_stack:
+         logger.exception(
+@@ -172,17 +277,7 @@ async def validation_exception_handler(req: Request, exc: RequestValidationError
+ 
+     # Build the message from exc.errors() instead of str(exc) - str(exc)
+     # leaks the server's file path via FastAPI's endpoint context.
+-    if errors:
+-        count = len(errors)
+-        label = "error" if count == 1 else "errors"
+-        reported = errors[:_MAX_REPORTED_ERRORS]
+-        message = f"{count} validation {label}:\n"
+-        message += "".join(f"  {_format_error(err)}\n" for err in reported)
+-        if count > len(reported):
+-            message += f"  ...and {count - len(reported)} more {label}\n"
+-        message = message.rstrip()
+-    else:
+-        message = "Validation error"
++    message = describe_errors(errors)
+ 
+     err = ErrorResponse(
+         error=ErrorInfo(
+diff --git a/vllm/entrypoints/served_fields.py b/vllm/entrypoints/served_fields.py
+--- a/vllm/entrypoints/served_fields.py
++++ b/vllm/entrypoints/served_fields.py
+@@ -13,8 +13,11 @@ value.
+ 
+ from __future__ import annotations
+ 
++import functools
+ from typing import Any
+ 
++from pydantic import BaseModel
++
+ from vllm.exceptions import VLLMValidationError
+ 
+ # (field, is the value served?, what to send instead)
+@@ -47,3 +50,26 @@ def check(request: Any) -> None:
+     for field, served, instead in RULES:
+         if field in getattr(type(request), "model_fields", {}) and not served(getattr(request, field, None)):
+             raise VLLMValidationError(f"{field} is not served here: {instead}", parameter=field)
++
++
++@functools.cache
++def schema_names() -> frozenset[str]:
++    """Every field name and alias of every model of this server's own (a module of ``vllm``): its schemas' words
++    (ref patch 65). A name in an answer to a caller is the server's word when it is one of these, and the caller's
++    when it is not (a key it chose for a mapping, a field it made up): the second is not repeated in an answer."""
++    known: set[str] = set()
++    seen: set[type] = set()
++    stack = list(BaseModel.__subclasses__())
++    while stack:
++        cls = stack.pop()
++        if cls in seen:
++            continue
++        seen.add(cls)
++        stack.extend(cls.__subclasses__())
++        if not cls.__module__.startswith("vllm."):
++            continue
++        for name, field in getattr(cls, "model_fields", {}).items():
++            known.add(name)
++            if field.alias:
++                known.add(field.alias)
++    return frozenset(known)
+diff --git a/vllm/renderers/inkling.py b/vllm/renderers/inkling.py
+--- a/vllm/renderers/inkling.py
++++ b/vllm/renderers/inkling.py
+@@ -69,7 +69,10 @@ def _resolve_inkling2_reasoning_effort(value: object) -> float:
+             value = float(value)
+     effort = _resolve_reasoning_effort(value)
+     if effort is None:
+-        raise ValueError(f"invalid Inkling reasoning_effort: {value!r}")
++        raise ValueError(
++            "reasoning_effort must be a number in [0.0, 0.99] or one of "
++            f"{', '.join(_NAMED_REASONING_EFFORT)}"
++        )
+     return float(effort)
+ 
+ 
+diff --git a/vllm/renderers/inkling_encoding.py b/vllm/renderers/inkling_encoding.py
+--- a/vllm/renderers/inkling_encoding.py
++++ b/vllm/renderers/inkling_encoding.py
+@@ -673,7 +673,7 @@ def _iter_inkling2_parts(content: Any) -> Iterator[tuple[str, str]]:
+ def _inkling2_effort_text(reasoning_effort: float) -> str:
+     if not 0.0 <= reasoning_effort <= _MAX_REASONING_EFFORT:
+         raise ValueError(
+-            f"Inkling reasoning_effort must be in [0.0, 0.99], got {reasoning_effort!r}"
++            "Inkling reasoning_effort must be in [0.0, 0.99]"
+         )
+     millieffort = round(reasoning_effort * 1000)
+     effort = round((millieffort / 1000) * 100) / 100
+diff --git a/vllm/v1/structured_output/utils.py b/vllm/v1/structured_output/utils.py
+--- a/vllm/v1/structured_output/utils.py
++++ b/vllm/v1/structured_output/utils.py
+@@ -103,7 +103,7 @@ def compile_regex_with_timeout(fn: Callable[[str], _T], pattern: str) -> _T:
+             f"Regex compilation timed out after {timeout}s. "
+             "The pattern may be too complex or contain constructs that "
+             "cause exponential state-space explosion (e.g. nested "
+-            f"quantifiers). Pattern: {pattern[:200]}"
++            f"quantifiers). It is {len(pattern)} characters long."
+         ) from None
+     else:
+         executor.shutdown(wait=False)

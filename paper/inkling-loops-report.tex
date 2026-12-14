@@ -1,0 +1,1146 @@
+\documentclass[10pt]{article}
+
+% ------------------------------------------------------------------ packages
+\usepackage[letterpaper,textwidth=5.5in,textheight=9in,top=1in,headsep=0.25in]{geometry}
+\usepackage{newtxtext,newtxmath}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{booktabs,tabularx,multirow,array,longtable}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage[font=small,labelfont=bf,skip=4pt]{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{tikz}
+\usetikzlibrary{positioning,fit,calc,arrows.meta,decorations.pathreplacing}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usepgfplotslibrary{groupplots}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!55!black,citecolor=green!40!black,urlcolor=blue!55!black]{hyperref}
+\usepackage{xurl}
+\usepackage[capitalise,nameinlink]{cleveref}
+
+\setlist{itemsep=1pt,topsep=3pt}
+\emergencystretch=3em
+\renewcommand{\arraystretch}{1.1}
+
+% ------------------------------------------------------------------ macros
+\definecolor{phbg}{RGB}{255,236,160}
+\newcommand{\ph}[1]{\colorbox{phbg}{\textsf{\scriptsize\bfseries [PLACEHOLDER: #1]}}}
+\newcommand{\phs}[1]{\colorbox{phbg}{\textsf{\scriptsize\bfseries [#1]}}}
+\newcommand{\Lh}[2]{L#1\,h#2}
+\newcommand{\loopsone}{\textsc{loops1}}
+\newcommand{\loopstwo}{\textsc{loops2}}
+\newcommand{\KL}{\mathrm{KL}}
+\definecolor{cA}{RGB}{31,119,180}
+\definecolor{cB}{RGB}{255,127,14}
+\definecolor{cC}{RGB}{44,160,44}
+\definecolor{cD}{RGB}{148,103,189}
+\definecolor{cGrey}{RGB}{127,127,127}
+
+\title{\vspace{-1.2em}\textbf{Finding and Removing Reasoning Loops\\ in Inkling-2-Mini}\\[0.35em]
+\Large Head-Level Localisation, Targeted Weight Offsets,\\ and a Faithful vLLM Serving Stack\\[0.5em]
+\large Technical Report}
+
+\author{Natan Freeman \\ Israel Ministry of Defense \\ \texttt{natanfreeman@icloud.com}}
+\date{\ph{publication date}}
+
+\begin{document}
+\maketitle
+
+% ==================================================================== ABSTRACT
+\begin{abstract}
+\noindent
+Inkling-2-Mini is an open-weights mixture-of-experts language model with a looped (weight-shared) core. Its model
+card says that it ``sometimes became stuck in long reasoning loops''. When it runs as an autonomous coding agent,
+these loops burn its whole 32,768-token output budget on a degenerate repetition such as \emph{``the decision --
+the decision -- \ldots''}. We report three pieces of work. \textbf{(i)} We built a serving stack: 44 patches to vLLM
+that serve the maker's checkpoint and prompt format exactly. It agrees with two independent references at every one
+of the model's 48 layer visits, and it scores 81.4\,\% (95\,\% CI 77.8--84.6) on SWE-bench Verified against the
+card's 79.2\,\%. We then show that the loops come from the model, not the server: a reference implementation
+reproduces a real 55k-token loop token by token. \textbf{(ii)} We locate the loops. Across 9 real loop prompts from 7
+agent tasks, a 48-condition layer ablation and a 12-condition head-group ablation find that six of the model's 576
+attention heads, heads 12--17 of layer~17, carry most of the looping: zeroing them alone cuts the loop rate from
+70.8\,\% to 17.6\,\%. The same six heads in layer~23, added to these, bring it to 3.7\,\%. \textbf{(iii)} We remove
+the loops with a 22.2\,MB weight patch (\loopstwo). It combines \(\sim\)11\,M parameters of full-rank offsets on 10
+weight slices of those heads, trained by distillation toward the ablated model with onset-only unlikelihood, with a
+halving of the heads' output and 16 output columns set to zero by gradient attribution. On 8 held-out loop contexts
+(64 samples each), \loopstwo{} lowers the loop rate from 78.9\,\% to 20.9\,\%, and changes the mean log-probability
+of clean agent text by 0.031 nats per token. The patch changes 10 tensor slices and nothing else, and it loads into
+the unmodified server. On the 106-task DeepSWE agent benchmark, \loopstwo{} solves \ph{N} tasks, against 36 for the
+unmodified model. Every measurement ran on one 32\,GB RTX~5090. As a result, nothing here was
+tested beyond a 131,072-token window, an eighth of the model's trained context.
+Code, adapters, data and server images: \url{https://github.com/NatanFreeman/inkling-2-mini-loops}.
+\end{abstract}
+
+% ==================================================================== 1 INTRODUCTION
+\section{Introduction}
+\label{sec:intro}
+
+Long-horizon coding agents call a language model hundreds of times per task, each time with a context of
+30,000--130,000 tokens of code, tool output and the model's own earlier reasoning. A failure that is rare per call
+becomes common per task. \emph{Degenerate repetition} is one such failure: the model enters a short cycle of tokens
+and never leaves it~\citep{holtzman2020curious,xu2022learning}. In an agent, one such reply consumes the whole output
+budget. The harness then either takes the truncated reply as an answer or asks again from a context that already
+leans toward the loop.
+
+Inkling-2-Mini~\citep{inkling2card} is a 24-layer mixture-of-experts model with a three-pass looped core. Its maker
+names this failure in the model card (``Repetitive reasoning'') and advises limits on output tokens and agent turns.
+We found it in our own agent runs. On a 106-task DeepSWE run with the Pi coding agent, 45 of 24,970 replies hit the
+32,768-token output limit. The degenerate loops among them came from 7 tasks and 11 distinct prompts
+(\cref{sec:deepswe}). When we sample at the maker's temperature from the exact contexts in which a loop occurred,
+the model loops in 38--100\,\% of samples (\cref{tab:heads}).
+
+This report answers three questions, in order:
+\begin{enumerate}[leftmargin=2em]
+  \item \textbf{Is the loop the model's, or the serving stack's?} A loop can come from a wrong position encoding, a mis-rendered
+  prompt or a wrong quantizer as easily as from the weights. We built a serving stack held to the maker's own
+  numerics (\cref{sec:stack}) and compared a real loop token by token with an independent reference
+  (\cref{sec:model-loop}).
+  \item \textbf{Where in the network is the loop computed?} We locate it by ablation, from layers down to 6-head
+  groups and then to individual output neurons (\cref{sec:localise}).
+  \item \textbf{Can it be removed without retraining the model or changing what the model does elsewhere?} We train
+  small, full-rank offsets on only the located heads, compose them with simple scalings, and measure loop rate and
+  harm on held-out contexts (\cref{sec:repair,sec:results}).
+\end{enumerate}
+
+\paragraph{Contributions.}
+\begin{itemize}[leftmargin=1.5em]
+  \item A vLLM serving stack for Inkling-2-Mini (44 patches on vLLM main at \texttt{94e09ea83}). It is held to the
+  maker's numerics by a teacher-forced, per-layer parity method that stays valid for a W4A4 model whose forward pass
+  is chaotic under quantization (\cref{sec:stack}, \cref{app:patches}).
+  \item Evidence that the reasoning loops are a property of the released weights: two independent implementations
+  agree on 198 of 200 tokens along a real loop at 55,351 tokens of context.
+  \item A localisation of the loop circuit to heads 12--17 of layers 17 and 23, which are global-attention layers.
+  The localisation is consistent across 7 tasks. It is backed by ablation, single-head controls and qualitative
+  inspection.
+  \item \loopstwo, a 22.2\,MB in-place weight patch. It lowers the held-out loop rate by 58 points at a clean-text
+  cost of 0.031 nats per token, and it ships with a hash-checked installer and a server manifest patch.
+  \item A record of what did \emph{not} work (scaled offsets, low-rank projections, neuron-only edits, learned
+  masks) and of every limitation, including the 131,072-token test ceiling (\cref{sec:limitations}).
+\end{itemize}
+
+% ==================================================================== 2 BACKGROUND
+\section{Background and related work}
+\label{sec:background}
+
+\subsection{Inkling-2-Mini}
+\label{sec:arch}
+
+\Cref{fig:arch} and \cref{tab:arch} summarise the architecture as the checkpoint's configuration states it. The
+model has 24 decoder layers of width 2,304. Each attention layer has 24 query heads and 8 key--value heads of
+dimension 128, a learned per-head output gate, per-head attention sinks, a 16-dimensional relative-position bias
+over a 1,024-token extent, and short causal convolutions. Layers 5, 11, 17 and 23 attend globally, with a
+logarithmic query scaling past 8,192 tokens. The other 20 layers use a 1,024-token sliding window. Every layer's
+feed-forward block routes each token to 8 of 128 experts. The experts are stored in NVFP4 (20 layers) or MXFP8 (4
+layers)~\citep{rouhani2023microscaling}, and they were trained quantized, activations included (W4A4).
+
+The model's distinguishing feature is its \emph{looped core}~\citep{dehghani2019universal,geiping2025recurrent}.
+Layers 6--17 run three times in sequence with shared weights, joined by a rank-64 gate. A forward pass therefore
+makes \(6 + 3\times12 + 6 = 48\) layer visits. Two consequences matter for this report. First, layer~17 is both a
+global-attention layer and the last layer of the core, so its heads run at the end of each of the three passes.
+Second, an edit to a core layer's weights acts on all three passes at once, so a weight patch cannot target one
+pass.
+
+\begin{figure}[t]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[
+  lay/.style={draw, rounded corners=1pt, minimum width=0.62cm, minimum height=0.62cm, font=\scriptsize, inner sep=0pt},
+  glob/.style={lay, fill=cA!18, draw=cA!80!black, thick},
+  hot/.style={lay, fill=cB!35, draw=cB!80!black, very thick},
+  lbl/.style={font=\scriptsize\itshape, text=black!70}]
+  % prelude
+  \foreach \i in {0,...,5}{
+    \ifnum\i=5 \node[glob] (p\i) at (\i*0.68,0) {\i}; \else \node[lay] (p\i) at (\i*0.68,0) {\i}; \fi }
+  % core
+  \foreach \i [evaluate=\i as \x using {(\i+1)*0.68+0.25}] in {6,...,17}{
+    \ifnum\i=11 \node[glob] (c\i) at (\x,0) {\i};
+    \else\ifnum\i=17 \node[hot] (c\i) at (\x,0) {\i};
+    \else \node[lay] (c\i) at (\x,0) {\i}; \fi\fi }
+  % coda
+  \foreach \i [evaluate=\i as \x using {(\i+1)*0.68+0.5}] in {18,...,23}{
+    \ifnum\i=23 \node[hot] (d\i) at (\x,0) {\i}; \else \node[lay] (d\i) at (\x,0) {\i}; \fi }
+  \node[fit=(p0)(p5), draw=black!40, dashed, inner sep=3pt, label={[lbl]below:prelude (1 pass)}] {};
+  \node[fit=(c6)(c17), draw=black!60, inner sep=3pt, label={[lbl]below:looped core, shared weights (3 passes)}] (core) {};
+  \node[fit=(d18)(d23), draw=black!40, dashed, inner sep=3pt, label={[lbl]below:coda (1 pass)}] {};
+  \draw[-{Stealth[length=4pt]}, thick, black!60] (core.north east) .. controls +(0.4,0.75) and +(-0.4,0.75) .. node[above, font=\scriptsize]{\(\times 3\) (rank-64 gate)} (core.north west);
+  \node[font=\scriptsize, anchor=north] at (core.south |- 0,-1.0) {\tikz\node[lay,minimum size=0.3cm]{};\ sliding-window attention (1,024)\qquad
+    \tikz\node[glob,minimum size=0.3cm]{};\ global attention\qquad
+    \tikz\node[hot,minimum size=0.3cm]{};\ global, loop heads 12--17 (this work)};
+\end{tikzpicture}}
+\caption{Inkling-2-Mini's layer schedule. Layers 6--17 run three times, giving 48 layer visits per token. The two
+layers where we found the loop circuit (orange) are the last global-attention layer of the core (17, visited three
+times) and the model's final layer (23).}
+\label{fig:arch}
+\end{figure}
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Inkling-2-Mini as served (checkpoint \texttt{c9d0283}), from its configuration and quantization files.}
+\label{tab:arch}
+\begin{tabular}{@{}ll@{\hspace{2em}}ll@{}}
+\toprule
+Layers / visits & 24 / 48 (core 6--17 \(\times\)3) & Experts & 128 routed, top-8, none shared \\
+Width & 2,304 & Expert precision & NVFP4 (20 layers), MXFP8 (4) \\
+Query / KV heads & 24 / 8, \(d_h=128\) & Other weights & BF16 / FP32 \\
+Global-attention layers & 5, 11, 17, 23 & Vocabulary & 200,058 (padded 201,024) \\
+Sliding window & 1,024 tokens & Trained context & 1,048,576 tokens \\
+Relative bias & \(d_\text{rel}=16\), extent 1,024 & Served window (ours) & 131,072 tokens \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Degenerate repetition}
+Repetition in neural text generation is long documented. It is usually attributed to a self-reinforcing effect:
+the more often a phrase has appeared, the likelier it is to appear again~\citep{holtzman2020curious,xu2022learning}.
+Proposed remedies act on decoding (sampling truncation, repetition penalties) or on training (unlikelihood
+objectives~\citep{welleck2020unlikelihood}). Decoding remedies change the maker's sampling distribution, which we
+treat as part of the model (\cref{sec:stack}). Full retraining is out of scope for a deployer. Our edit is therefore
+local and trained, and we keep the decoding rule unchanged.
+
+\subsection{Localising behaviour in attention heads}
+Copying behaviour in transformers has been traced to specific attention heads, induction heads among
+them~\citep{olsson2022induction}. Many heads can be removed at small cost~\citep{michel2019sixteen,voita2019analyzing},
+and causal interventions (ablation, activation patching, gradient-based attribution patching) can find the
+components that carry a behaviour~\citep{meng2022locating,wang2023interpretability,syed2023attribution}. We use
+zero-ablation at three granularities (layer, 6-head group, output neuron), always measured by its effect on real
+sampled behaviour, not on a proxy logit. We repair by distillation~\citep{hinton2015distilling} into full-rank
+offsets on the located slices, a narrower intervention than adapters such as LoRA~\citep{hu2022lora}, which spread
+over whole matrices.
+
+% ==================================================================== 3 SERVING STACK
+\section{A faithful serving stack}
+\label{sec:stack}
+
+A loop study is only as good as its forward pass. Our requirement is that the model run \emph{as its maker trained
+it}. Inkling's training code is not public. The closest statements of it are the checkpoint's own quantization
+declaration and the maker's vLLM kernels, whose comments name ``the reference'' at every rounding decision.
+
+\subsection{What ``exact'' means for a W4A4 model}
+\label{sec:parity}
+A free-running comparison of two correct implementations of this model is not informative. One BF16 ulp of
+difference before an expert flips NVFP4 codes. After 48 layer visits, two correct implementations differ by
+50--65\,\% relative L2 in the hidden state and by 1.0--1.4 nats of KL at the logits, with 76--78\,\% argmax agreement.
+We therefore prove exactness \emph{component by component under teacher forcing}. Each reference layer visit is
+given the served engine's own input, and a component passes when the engine is as close to each of two references
+as the references are to each other. The two references are Hugging Face transformers' port in FP32 with exact
+functions (the oracle) and the same port in its own BF16. Discrete operations (the activation quantizers) must
+match their specification bit for bit. \Cref{tab:parity} summarises the results.
+
+\begin{table}[t]
+\centering\small
+\caption{Numerical parity of the served stack (teacher-forced, 2,048-token prompt unless stated). Relative L2 error
+per layer visit. The engine is as close to each reference as the two references are to each other.}
+\label{tab:parity}
+\begin{tabularx}{\linewidth}{@{}Xr@{}}
+\toprule
+Comparison & Result \\
+\midrule
+Free-running, any pair of implementations (final visit) & 50--65\,\%; logits KL 1.0--1.4 nats \\
+Per visit: served vs.\ FP32 oracle / vs.\ BF16 reference & 1.3--5.4\,\% / 1.0--5.8\,\% \\
+Per visit: BF16 reference vs.\ FP32 oracle (the floor) & 1.6--3.4\,\% \\
+Attention alone vs.\ oracle (8 roundings predict \(\approx\)0.3\,\%) & 0.35--0.63\,\% \\
+MoE alone vs.\ oracle (router top-8 identical in 47 of 48 visits) & 0.06--0.67\,\% \\
+Output head on served final state vs.\ oracle & KL \(3.5\times10^{-6}\) nats, argmax 100\,\% \\
+NVFP4 / MXFP8 activation quantizers vs.\ specification (41,031 rows) & 0 rows differ \\
+Global attention at 90,112 tokens vs.\ BF16 reference & 0.66--1.06\,\%, flat by position \\
+CUDA graphs, prefix-cache resume, CPU KV tier vs.\ verified eager path & bit-identical \\
+Prompt rendering vs.\ maker's renderer (65 conversations; 1,909 real agent prompts) & 65/65; 1,909/1,909 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{The patch series}
+\label{sec:patches}
+The server is vLLM~\citep{kwon2023vllm}, as the official nightly image of main at commit \texttt{94e09ea83}, with 44 patches (numbered
+04--47) applied offline. Each patch is pinned by SHA-256 to the bytes of every file it touches, before and after.
+Against vLLM main the change is 6,476 added lines. \Cref{app:patches} lists every patch with its purpose. They fall
+into six groups:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Model fidelity.} The text is encoded by the maker's own tokenizer rather than \texttt{tokenizer.json},
+  whose BPE splits punctuation runs differently. Before this patch, 1,095 of 1,909 real agent prompts rendered
+  differently from the maker's renderer; after it, none did (patch 43). Messages-API bodies are read as the maker's
+  reader reads them (32), and pictures are read as the maker's renderer reads them (34, 39). The KV cache must be
+  BF16 or the server refuses to start (41). A caller's stop sequences end a turn only in the visible answer, never in
+  the reasoning (37).
+  \item \textbf{Agent correctness.} Tool calls are parsed strictly (12). An answer cut inside a tool call by its
+  length ends with \texttt{length}, never with a 500 that the client retries without end (42, found by the SWE-bench
+  run). Context-overflow refusals carry exact token counts (14). A cut answer can be resumed on any server of the
+  same build (38). Every model file is hashed at each start (27).
+  \item \textbf{Cache and scheduling.} Every request must carry \texttt{kv\_scope}, and only one request per line of
+  work may be in flight (06, 11). A finished turn's KV stays resumable in all twelve KV groups, conv-state groups
+  included (17). The cache salt is derived from a shared prefix (44). On the RTX~5090, long prefills are capped at
+  640 tokens per step (36).
+  \item \textbf{Load-balancer statistics.} The statistics document that the upstream load balancer routes by, in
+  schemas 6--8 (07, 08, 18, 47).
+  \item \textbf{Privacy and robustness.} No request content reaches any log or error answer (10, 19, 22, 23). Request
+  bodies, JSON structure, media and grammar compilation are bounded (21, 25, 28, 30, 31, 33, 35, 40, 46). Only the
+  served routes are mounted (24). The server refuses to start if a core dump could be written (15). Watchdogs end a
+  hung engine (16).
+  \item \textbf{Plan and launch.} \texttt{vllm serve} chooses its plan from the GPU it finds and refuses unsafe
+  settings (04).
+\end{itemize}
+
+\noindent
+For the loop study we also added in-memory ablation hooks to the model's attention and MoE forward functions. They
+scale a layer's output, or a head's gated output before \(W_o\), on chosen loop passes. These hooks are research
+instrumentation in the served image's code path. They are not part of the shipped patch series.
+
+\subsection{End-to-end checks}
+\label{sec:e2e}
+Parity tests check components. A benchmark checks the whole agent loop: renderer, parser and tool round trip.
+\Cref{tab:bench} reports two benchmarks.
+
+\begin{table}[t]
+\centering\small
+\caption{End-to-end benchmarks of the served stack (unmodified weights), RTX~5090, maker's sampling (temperature
+1.0) and default reasoning effort (high, 0.9).}
+\label{tab:bench}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrcr@{}}
+\toprule
+Benchmark & Agent & Solved & 95\,\% CI & Card \\
+\midrule
+SWE-bench Verified (500 tasks) & mini-swe-agent 2.4.6 (bash) & 407 (81.4\,\%) & 77.8--84.6 & 79.2\,\% \\
+DeepSWE (106 of 113 tasks) & Pi 0.83.0 + 8 fixes & 36 (34.0\,\%) & 25.6--43.4 & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+On SWE-bench Verified~\citep{jimenez2024swebench} the stack sits within noise of the model card, so no gross error
+remains in the served path. Of 32 instances without a patch, 23 filled the context window. The DeepSWE
+run~\citep{deepswe} uses Pi, the agent the maker showed the model in. Seven of DeepSWE's 113 tasks are excluded
+because their own reference solution fails on our task images. It is not comparable to published DeepSWE numbers.
+It is the baseline for \cref{sec:deepswe}. For speed, one stream decodes 178 tokens\,s\(^{-1}\) and eight
+concurrent streams 825 tokens\,s\(^{-1}\) in total.
+
+% ==================================================================== 4 LOCALISATION
+\section{Localising the loop}
+\label{sec:localise}
+
+\subsection{Definitions and data}
+\label{sec:defs}
+
+\paragraph{Loop.}
+A sampled continuation \emph{loops} if some sequence of \(L\in\{3,\dots,8\}\) tokens repeats at least 6 times in a
+row. The \emph{loop rate} of a context is the fraction of \(N\) continuations of length \(T\) that loop, sampled at
+temperature 1.0 (the maker's \texttt{generation\_config}) with fixed per-request seeds, which are identical across
+conditions. Unless stated otherwise, \(N{=}64\) and \(T{=}600\). We also report \(\text{rep}_4\), the share of
+4-grams in a continuation that already occurred earlier in it.
+
+\paragraph{Loop prompts.}
+We collected the agent contexts at which a reply was cut at the output limit during the 106-task DeepSWE run. We
+reconstructed each one byte for byte from the agent's session with the agent's own code, and rendered it with the
+server's renderer. This gave 11 prompts from 7 tasks. Two had a base loop rate under 30\,\% and were dropped,
+leaving 9 prompts (30k--92k tokens) with a mean base loop rate of 70.8\,\%.
+
+\paragraph{Cost.}
+An edit that stops loops by breaking the model is useless. We measure harm on 8 loop-free agent contexts from 8
+\emph{other} tasks, as the change in the mean log-probability of each context's last 4,000 tokens (teacher-forced,
+prefix caching off). In the sweep (\cref{sec:sweep}) we report the signed mean (negative means harm). For the
+repair candidates (\cref{sec:results}) we report the mean absolute change, so that an edit cannot appear free by
+making some contexts likelier and others less likely. A control that turns off every layer's attention scores
+\(-9.81\) (range \(-6.8\) to \(-11.4\)), and each context's baseline repeats exactly, so the metric has the right
+sign and scale.
+
+\subsection{The loop belongs to the model}
+\label{sec:model-loop}
+We took a real loop prompt (55,351 tokens) and sampled it 4 times on the served stack. Two samples fell into
+\emph{``the epilogue --- the epilogue --- \ldots''} within 20 tokens. We then scored the first 200 generated tokens
+of a looping sample with an independent reference: transformers' implementation in BF16 with the maker's activation
+functions, run as one 55,551-token forward. The reference's top token equals the served choice at 198 of 200
+positions. The other two are near-ties that the server sampled at temperature 1. The log-probability of each served
+token differs by 0.0033 nats on average. Once inside the loop, every repeated token has probability above 0.99
+under both. The probability of staying in the loop for the 180 tokens after the fork is 0.928 under the server and
+0.926 under the reference. The loop is in the weights.
+
+\subsection{Layer screen}
+\label{sec:sweep}
+We zeroed each layer's attention output or MoE output on all of its passes, giving 48 conditions. Each condition
+was measured on the 9 prompts with 32 samples of 400 tokens, since every loop we had seen started within 20--200
+tokens. The baseline at this setting is 61.8\,\%. \Cref{fig:screen} shows the result. Only two conditions come
+close to eliminating loops: \textbf{attention of layer~17} (4.5\,\%) and \textbf{attention of layer~23} (6.6\,\%).
+Both are global-attention layers. The next strongest, attention of layer~11 (46.9\,\%), is also global. No MoE
+ablation cuts the loop rate below 48\,\%. The loop is an attention phenomenon, carried by the model's long-range
+layers, which is consistent with a copying mechanism that reads earlier occurrences of the cycle.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\linewidth, height=5.0cm,
+  ybar=0pt, bar width=3.2pt,
+  ymin=0, ymax=80, ylabel={Loop rate (\%)}, ylabel style={font=\small},
+  xlabel={Layer (attention or MoE output zeroed on all passes)}, xlabel style={font=\small},
+  xtick={0,...,23}, xticklabel style={font=\scriptsize}, yticklabel style={font=\scriptsize},
+  enlarge x limits=0.03,
+  legend style={font=\scriptsize, at={(0.5,1.02)}, anchor=south, draw=none, legend columns=3},
+  legend image code/.code={\draw[#1] (0cm,-0.1cm) rectangle (0.25cm,0.1cm);},
+  extra y ticks={61.8}, extra y tick labels={}, extra y tick style={grid=major, major grid style={dashed, black!50}},
+  ymajorgrids, grid style={black!8},
+  every node near coord/.append style={font=\tiny},
+]
+\addplot[fill=cA, draw=cA!70!black] coordinates {(0,71.5) (1,62.2) (2,62.8) (3,64.9) (4,64.2) (5,70.1) (6,53.5) (7,65.3) (8,68.4) (9,63.5) (10,60.1) (11,46.9) (12,66.0) (13,67.0) (14,68.1) (15,70.5) (16,71.9) (17,4.5) (18,73.6) (19,66.7) (20,71.2) (21,61.5) (22,61.8) (23,6.6)};
+\addplot[fill=cB!80, draw=cB!70!black] coordinates {(0,62.5) (1,59.7) (2,62.8) (3,66.3) (4,63.2) (5,61.1) (6,52.8) (7,59.7) (8,60.8) (9,57.6) (10,59.7) (11,63.5) (12,54.5) (13,54.5) (14,59.4) (15,64.9) (16,66.3) (17,52.8) (18,67.7) (19,62.2) (20,69.4) (21,66.3) (22,66.0) (23,48.3)};
+\legend{attention off, MoE off}
+\node[font=\scriptsize, anchor=south] at (axis cs:17,6) {4.5};
+\node[font=\scriptsize, anchor=south] at (axis cs:23,8) {6.6};
+\addlegendimage{dashed, black!50, line legend}\addlegendentry{baseline 61.8\,\%}
+\end{axis}
+\end{tikzpicture}
+\caption{Layer screen: mean loop rate over 9 loop prompts (7 tasks) with one layer's attention or MoE output zeroed
+on every pass (32 samples \(\times\) 400 tokens per prompt). Only the attention of layers 17 and 23, both global,
+removes most loops. Clean-text costs for every condition are in \cref{tab:screen-full}.}
+\label{fig:screen}
+\end{figure}
+
+\subsection{Head-group sweep}
+\label{sec:heads}
+Zeroing a whole layer's attention is far too destructive to ship: the cost of layer~23's is \(-1.25\) nats per
+token. For each attention layer that cut the screen by at least 10 points (layers 11, 17 and 23), we zeroed each of
+its four 6-head groups in turn, at the full \(N{=}48\), \(T{=}600\) setting. \Cref{tab:heads} gives every prompt's
+rate. \Cref{fig:heads} plots the means.
+
+A single group, \textbf{heads 12--17 of layer 17}, reduces the mean loop rate from 70.8\,\% to 17.6\,\%. It brings 8
+of the 9 prompts to 27\,\% or below, across all 7 tasks. The exception is \texttt{scr-1082} (88k tokens, 100\,\%
+\(\to\) 69\,\%). The matching group in layer~23 is the second strongest (42.1\,\%). Zeroed together, the two groups
+bring every prompt to 15\,\% or below (mean 3.7\,\%) at a cost of \(-0.177\). The other ten groups have little or
+no effect, and two of them \emph{raise} the loop rate (\Lh{17}{6--11}: 78.5\,\%). The result is specific to these
+heads and does not come from removing attention capacity in general. In an earlier, smaller sweep on 3 prompts,
+zeroing the 48 heads of layers 16 and 17 one at a time each moved the looping reply's log-probability by less than
+0.003 nats. The effect needs the group, which suggests the six heads work together rather than one head carrying
+it.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\linewidth, height=4.6cm,
+  ybar, bar width=9pt, bar shift=0pt, tick pos=left,
+  ymin=0, ymax=92, ylabel={Mean loop rate (\%)}, ylabel style={font=\small},
+  xmin=-0.6, xmax=13.6,
+  xtick={0,...,13},
+  xticklabels={none,L11 0--5,L11 6--11,L11 12--17,L11 18--23,L17 0--5,L17 6--11,L17 12--17,L17 18--23,L23 0--5,L23 6--11,L23 12--17,L23 18--23,L17+L23 12--17},
+  xticklabel style={font=\scriptsize, rotate=40, anchor=north east},
+  yticklabel style={font=\scriptsize},
+  nodes near coords, nodes near coords style={font=\tiny},
+  ymajorgrids, grid style={black!8},
+]
+\addplot[fill=cGrey!60, draw=black!60] coordinates {(0,70.8)};
+\addplot[fill=cA!70, draw=cA!70!black] coordinates {(1,66.7) (2,55.6) (3,65.5) (4,66.2) (5,68.5) (6,78.5) (8,50.5) (9,60.4) (10,68.1) (11,42.1) (12,72.9)};
+\addplot[fill=cB, draw=cB!70!black] coordinates {(7,17.6) (13,3.7)};
+\end{axis}
+\end{tikzpicture}
+\caption{Head-group sweep: mean loop rate over the 9 prompts when one 6-head group is zeroed (48 samples \(\times\)
+600 tokens). Heads 12--17 of layer 17 carry most of the looping, and heads 12--17 of layer 23 most of the rest.}
+\label{fig:heads}
+\end{figure}
+
+\begin{table}[t]
+\centering\scriptsize
+\setlength{\tabcolsep}{3.4pt}
+\caption{Loop rate (\%) per prompt with one 6-head group zeroed on all passes (48 samples \(\times\) 600 tokens;
+baseline 64 \(\times\) 600). Cost: signed change in mean log-probability of 8 clean agent contexts, nats per token
+(negative means harm). Prompt lengths 30k--92k tokens.}
+\label{tab:heads}
+\begin{tabular}{@{}lrrrrrrrrrrr@{}}
+\toprule
+Heads zeroed & scr-1082 & scr-1094 & anko & anko-fn & dynamo & koota-q & koota-p & oxvg & valibot & \textbf{mean} & cost \\
+\midrule
+none & 100 & 77 & 83 & 73 & 41 & 98 & 38 & 81 & 47 & 70.8 & 0 \\
+\midrule
+\Lh{11}{0--5} & 98 & 75 & 65 & 69 & 50 & 98 & 23 & 85 & 38 & 66.7 & \(+0.059\) \\
+\Lh{11}{6--11} & 100 & 27 & 40 & 38 & 6 & 92 & 73 & 79 & 46 & 55.6 & \(+0.223\) \\
+\Lh{11}{12--17} & 96 & 60 & 83 & 67 & 35 & 100 & 21 & 83 & 44 & 65.5 & \(-0.032\) \\
+\Lh{11}{18--23} & 100 & 58 & 85 & 54 & 33 & 100 & 25 & 92 & 48 & 66.2 & \(+0.194\) \\
+\Lh{17}{0--5} & 100 & 54 & 77 & 65 & 23 & 98 & 48 & 85 & 67 & 68.5 & \(+0.082\) \\
+\Lh{17}{6--11} & 100 & 69 & 96 & 83 & 46 & 98 & 54 & 83 & 77 & 78.5 & \(-0.345\) \\
+\textbf{\Lh{17}{12--17}} & 69 & 23 & 4 & 0 & 0 & 27 & 8 & 0 & 27 & \textbf{17.6} & \(+0.149\) \\
+\Lh{17}{18--23} & 88 & 56 & 60 & 31 & 8 & 83 & 38 & 56 & 33 & 50.5 & \(-0.043\) \\
+\Lh{23}{0--5} & 100 & 79 & 71 & 60 & 25 & 98 & 2 & 58 & 50 & 60.4 & \(-0.075\) \\
+\Lh{23}{6--11} & 98 & 67 & 85 & 77 & 48 & 100 & 27 & 67 & 44 & 68.1 & \(-0.015\) \\
+\Lh{23}{12--17} & 90 & 54 & 52 & 21 & 8 & 94 & 2 & 33 & 25 & 42.1 & \(-0.381\) \\
+\Lh{23}{18--23} & 98 & 85 & 90 & 73 & 54 & 100 & 40 & 71 & 46 & 72.9 & \(-0.056\) \\
+\midrule
+\textbf{\Lh{17}{12--17} + \Lh{23}{12--17}} & 15 & 8 & 0 & 0 & 0 & 0 & 0 & 0 & 10 & \textbf{3.7} & \(-0.177\) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{What the ablated model writes}
+\label{sec:inspect}
+A low loop rate could also mean incoherent text that merely fails to repeat. We read the samples. With the twelve
+heads zeroed, 3 of 72 samples on the 9 prompts loop from the start of the reply (unmodified: 49 of 72). The others
+are coherent and on task: concrete reasoning about the code, followed by tool calls. We also tested \emph{escape}: we
+cut a looping sample after its third copy of the repeated unit and continued it. With the heads zeroed, the model
+leaves the loop on 6 of 9 prompts (36 of 72 continuations still loop, against 66 of 72 unmodified). On the three
+hardest prompts, cut after the first copy, 16 of 24 still loop (unmodified: 24 of 24). The ablated model is
+therefore a reasonable \emph{teacher}. It does not loop, and it still does the task. Its cost of \(-0.177\) nats per
+token is too high to ship as is, which motivates the repair in \cref{sec:repair}.
+
+% ==================================================================== 5 REPAIR
+\section{Removing the loop}
+\label{sec:repair}
+
+\subsection{Trainable offsets on the located slices}
+\label{sec:offsets}
+Let \(\mathcal{H}=\{12,\dots,17\}\) and \(\mathcal{L}=\{17,23\}\). For each \(\ell\in\mathcal{L}\) we add a full-rank
+FP32 offset \(\Delta\) to five slices of frozen weights. Each slice is the part of the matrix that belongs to the
+heads in \(\mathcal{H}\):
+\begin{equation}
+\label{eq:slices}
+\begin{aligned}
+W_q[\mathcal{H}] &\in \mathbb{R}^{768\times2304}, &
+W_\text{gate}[\mathcal{H}] &\in \mathbb{R}^{768\times2304}, &
+W_o[:,\mathcal{H}] &\in \mathbb{R}^{2304\times768},\\
+W_\text{sink}[\mathcal{H}] &\in \mathbb{R}^{6\times2304}, &
+W_\text{rel}[\mathcal{H}] &\in \mathbb{R}^{96\times2304}. &&
+\end{aligned}
+\end{equation}
+In each case the slice is rows for the query, output-gate, sink and relative-position projections, and columns
+\(1536{:}2304\) for the output projection. This gives 10 slices and about 11\,M parameters (0.05\,\% of the model).
+In the forward pass the effective weight is \(\mathrm{bf16}(W+\Delta)\), so the student computes in the deployed
+precision. Keys, values, the MoE and every other head are frozen. Because layer~17 is in the core, its offsets act on
+all three passes.
+
+We train in a reference implementation of the model, not in vLLM. This implementation reproduces the maker's NVFP4
+and MXFP8 expert kernels bit for bit and runs attention with an explicit KV cache, so a 95k-token context fits in
+32\,GB (prefill 82\,s, 3.05\,GiB of KV, 26.4\,GiB peak). The model amplifies tiny numerical differences: halving the
+query block size alone moves the next-token distribution by a mean KL of 0.116. To stop rounding noise from
+dominating the training signal, we moved expert GEMMs and attention outputs to FP32 accumulation with a single
+rounding at the end. We then checked that the cached and uncached forwards agree at every position to within one
+BF16 step at layer~0.
+
+\subsection{Objective: distillation toward the ablated model}
+\label{sec:objective}
+\paragraph{Data.}
+We mined the 24,970 requests of the unmodified DeepSWE run for loop-prone contexts. We rebuilt 181 candidates
+offline, using the run's own agent code, system prompt and tool definitions, and screened 121 of them with 8 samples
+of 300 tokens each. A context is a \emph{loop item} if the unmodified model loops in at least 2 of 8 samples. For
+loop items we also drew 8 samples with the twelve heads zeroed. A context is a \emph{clean item} if the model loops
+in 0 of 8. Contexts with exactly 1 of 8 were left out. Two tasks, \texttt{oxvg} and \texttt{valibot}, were held out
+entirely. The training set has 16 loop items (64 sequences) and 40 clean items (4 sequences each).
+
+\paragraph{Targets.}
+For a loop item the teacher \(p_T\) is the model with \(\mathcal{H}\) zeroed in \(\mathcal{L}\). For a clean item it
+is the unmodified model, so the student must not change there. At every reply position \(t\) we store the teacher's
+top-32 log-probabilities plus a single ``rest'' bucket, and minimise a truncated KL:
+\begin{equation}
+\label{eq:kl}
+\KL_{32}\!\left(p_T \,\|\, p_\theta\right)_t = \sum_{v\in\text{top}_{32}} p_T(v)\log\frac{p_T(v)}{p_\theta(v)}
+\;+\; p_T(\bar v)\log\frac{p_T(\bar v)}{p_\theta(\bar v)},
+\end{equation}
+where \(\bar v\) is the rest of the vocabulary.
+
+\paragraph{Onset-only unlikelihood.}
+A smoke test showed a problem with plain distillation. On one loop item the \emph{teacher itself} continues the
+repetition at 2,381 of 2,383 in-loop positions: once a sequence is deep in a loop, even the ablated model copies it.
+Distilling there teaches the student nothing useful. Let \(R\) be the positions inside a repetition (the 6-copy rule
+of \cref{sec:defs}) where the teacher's argmax equals the repeated token \(r_t\). We give those positions zero KL
+weight. Within the first two copies after the unit's first occurrence (the onset) we add an unlikelihood
+term~\citep{welleck2020unlikelihood}. Deeper positions are left out. The loss of one item is
+\begin{equation}
+\label{eq:loss}
+\mathcal{L}(\theta) = \frac{\sum_t w_t\,\KL_{32}(p_T\|p_\theta)_t \;+\; \sum_t u_t\,\bigl[-\log\bigl(1-p_\theta(r_t)\bigr)\bigr]}{\sum_t w_t+\sum_t u_t},
+\end{equation}
+with \(w_t = \mathbf{1}[t\notin R]\) and \(u_t = 0.5\cdot\mathbf{1}[t\in R_\text{onset}]\), where \(R_\text{onset}\subset R\)
+holds the positions within two copies of a repetition's first occurrence.
+On the smoke-test item this gives 2,275 KL positions, 134 unlikelihood positions and 2,247 positions left out.
+
+\paragraph{Optimisation.}
+AdamW (\(\beta=(0.9,0.99)\), no weight decay), learning rate \(3\times10^{-5}\), gradient clipping at 1.0, batches
+of 4 replies, 3 epochs (312 steps). Gradients reach all 10 offsets and no frozen weight. Gradient checkpointing does
+not change the gradients. Mean loss on loop items fell from 0.108 (epoch 1) to 0.048 (epoch 3), and on clean items
+from 0.0047 to 0.0037. The held-out KL to the teacher on \texttt{valibot} fell from 0.676 to 0.179, but stayed flat
+on \texttt{oxvg} (0.037 to 0.025).
+
+\subsection{Neuron-level attribution}
+\label{sec:neurons}
+To test whether the loop is concentrated even more finely, we defined a \emph{neuron} as one column of \(W_o\)
+inside the twelve heads, which gives \(2\times768=1{,}536\) neurons. We give each neuron a scale \(s_j\) (initially
+1) and compute two attributions on the unmodified model over the training items:
+\begin{equation}
+\label{eq:attr}
+a^\text{loop}_j = \frac{\partial}{\partial s_j}\sum_{t\in\text{onsets}}\log p(r_t),\qquad
+a^\text{clean}_j = \sum_{\text{replies}}\Bigl(\frac{\partial}{\partial s_j}\log p(\text{reply})\Bigr)^2 .
+\end{equation}
+The first is activation times gradient at the loop onsets, so turning neuron \(j\) off changes the onset
+log-probability by about \(-a^\text{loop}_j\). The second is a Fisher-style, sign-free sensitivity on clean replies.
+We rank neurons by \(a^\text{loop}\), or by the ratio \(a^\text{loop}/a^\text{clean}\), and zero the top \(k\). We
+also learn a mask directly: per-neuron scales \(s\in[0,1.5]\), trained with the objective of \cref{eq:loss} plus
+\(0.02\cdot\overline{|1-s|}\), using Adam with learning rate \(10^{-2}\) for 2 epochs.
+
+\subsection{Composition and the shipped patch}
+\label{sec:compose}
+Trained offsets, head scaling and neuron zeroing all act on the same 10 slices, so they compose. We evaluated
+scalings of the offsets (\(\times0.5\), \(\times1.5\), \(\times2\)), their top-8 and top-32 singular directions,
+heads scaled by 0.5 (\(W_o[:,\mathcal{H}]\times0.5\)), neuron edits and combinations of these
+(\cref{tab:variants}). Two patches were shipped:
+
+\begin{description}[leftmargin=1.5em, font=\normalfont\bfseries]
+  \item[\loopsone] Trained offsets, with the output of heads 12--17 then halved, in both layers.
+  \item[\loopstwo] \loopsone{} with 16 output columns also set to 0. These are the top 16 by \(a^\text{loop}\):
+  layer~17 columns \(1536+\{11, 402, 418, 419, 431, 442, 570, 651, 675, 698, 751, 752\}\) and layer~23 columns
+  \(1536+\{17, 102, 145, 230\}\).
+\end{description}
+
+\noindent
+Each patch is a 22.2\,MB \texttt{safetensors} file holding the \emph{final} BF16 values of the 10 slices (not
+differences), with the original model's SHA-256 and each slice's SHA-256 before and after. A standard-library Python
+script patches the 19.5\,GB model file in place. It refuses any file other than the original or its own patch, it
+can resume an interrupted patch, and it changes no tensor names, shapes, dtypes or header bytes. The served stack
+hashes every model file at every start (patch 27), so a one-line change to the image's manifest
+(\texttt{patch\_server.sh}) produces an image that accepts the patched file and refuses the original. No code
+changes.
+
+% ==================================================================== 6 RESULTS
+\section{Results}
+\label{sec:results}
+
+\subsection{Variants on the two held-out tasks}
+\label{sec:variants}
+\Cref{tab:variants} and \cref{fig:pareto} compare every edit on the first held-out set (one context each from
+\texttt{oxvg} and \texttt{valibot}, 32 samples \(\times\) 600 tokens). We report the cost as the mean absolute change
+in log-probability on the 8 clean contexts.
+
+\begin{table}[t]
+\centering\small
+\caption{Repair variants on the two held-out loop contexts (32 \(\times\) 600 tokens each). Cost is the mean
+\(|\Delta \log p|\) per token on 8 clean contexts (signed value in parentheses). Lower is better for both.}
+\label{tab:variants}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Family & Edit & oxvg & valibot & \textbf{Mean loop} & Cost \\
+\midrule
+-- & unmodified & 78.1 & 43.8 & 60.9 & 0 \\
+Ablation & heads 12--17 zeroed (teacher) & 0.0 & 9.4 & 4.7 & 0.177 (\(-0.177\)) \\
+ & heads 12--17 \(\times0.5\) & 12.5 & 31.2 & 21.9 & 0.069 (\(-0.069\)) \\
+\midrule
+Trained & offsets & 28.1 & 12.5 & 20.3 & 0.077 (\(+0.075\)) \\
+ & offsets \(\times0.5\) & 56.2 & 56.2 & 56.2 & 0.037 (\(+0.033\)) \\
+ & offsets \(\times1.5\) & 6.2 & 0.0 & 3.1 & 0.106 (\(+0.104\)) \\
+ & offsets \(\times2\) & 6.2 & 0.0 & 3.1 & 0.138 (\(+0.135\)) \\
+ & offsets, top-8 SVD & 12.5 & 15.6 & 14.1 & 0.084 (\(+0.084\)) \\
+ & offsets, top-32 SVD & 21.9 & 9.4 & 15.6 & 0.071 (\(+0.071\)) \\
+\midrule
+Neuron & loop top-16 off & 43.8 & 31.2 & 37.5 & 0.014 (\(-0.009\)) \\
+ & loop top-64 off & 0.0 & 37.5 & 18.8 & 0.118 (\(+0.111\)) \\
+ & loop top-256 off & 0.0 & 3.1 & 1.6 & 0.165 (\(+0.151\)) \\
+ & ratio top-16 off & 9.4 & 43.8 & 26.6 & 0.024 (\(+0.014\)) \\
+ & ratio top-64 off & 15.6 & 37.5 & 26.6 & 0.174 (\(+0.174\)) \\
+ & ratio top-256 off & 0.0 & 6.2 & 3.1 & 0.159 (\(+0.148\)) \\
+ & learned mask, epoch 1 & 46.9 & 37.5 & 42.2 & 0.085 (\(+0.084\)) \\
+ & learned mask, epoch 2 & 15.6 & 40.6 & 28.1 & 0.126 (\(+0.126\)) \\
+\midrule
+\textbf{Composed} & \textbf{offsets + heads \(\times0.5\) (\loopsone)} & 6.2 & 15.6 & \textbf{10.9} & \textbf{0.034} (\(-0.015\)) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.82\linewidth, height=6.0cm,
+  xlabel={Cost: mean \(|\Delta\log p|\) on clean contexts (nats/token)}, ylabel={Mean loop rate (\%)},
+  xlabel style={font=\small}, ylabel style={font=\small},
+  xmin=-0.01, xmax=0.19, ymin=-3, ymax=66,
+  scaled x ticks=false, xticklabel style={/pgf/number format/fixed, /pgf/number format/precision=2},
+  ticklabel style={font=\scriptsize}, grid=major, grid style={black!8},
+  legend style={font=\scriptsize, at={(0.99,0.99)}, anchor=north east, draw=black!20},
+  every node near coord/.append style={font=\tiny},
+]
+\addplot[only marks, mark=*, mark size=2.2pt, color=cGrey] coordinates {(0,60.9)};
+\addplot[only marks, mark=square*, mark size=2pt, color=cA] coordinates {(0.177,4.7) (0.069,21.9)};
+\addplot[only marks, mark=triangle*, mark size=2.6pt, color=cC] coordinates {(0.077,20.3) (0.037,56.2) (0.106,3.1) (0.138,3.1) (0.084,14.1) (0.071,15.6)};
+\addplot[only marks, mark=diamond*, mark size=2.6pt, color=cD] coordinates {(0.014,37.5) (0.118,18.8) (0.165,1.6) (0.024,26.6) (0.174,26.6) (0.159,3.1) (0.085,42.2) (0.126,28.1)};
+\addplot[only marks, mark=star, mark size=4pt, very thick, color=cB] coordinates {(0.034,10.9)};
+\legend{unmodified, ablation, trained offsets, neuron edits, \loopsone}
+\node[font=\tiny, anchor=west] at (axis cs:0.004,60.9) {unmodified};
+\node[font=\tiny, anchor=south] at (axis cs:0.177,6.0) {heads off};
+\node[font=\tiny, anchor=south] at (axis cs:0.069,22.8) {heads \(\times0.5\)};
+\node[font=\tiny, anchor=north] at (axis cs:0.077,19.3) {offsets};
+\node[font=\tiny, anchor=north west] at (axis cs:0.036,10.4) {offsets + heads \(\times0.5\)};
+\node[font=\tiny, anchor=west] at (axis cs:0.017,37.5) {top-16 off};
+\end{axis}
+\end{tikzpicture}
+\caption{Loop rate against clean-text cost for every variant of \cref{tab:variants} on the two held-out contexts.
+The composition of trained offsets with halved heads (\loopsone) lies closest to the origin.}
+\label{fig:pareto}
+\end{figure}
+
+Four observations follow. \textbf{(1)} The trained offsets reach a loop rate of 20.3\,\% at less than half the
+teacher's cost. Scaling them up lowers the loop rate further but raises the cost linearly. \textbf{(2)} The trained
+offsets are nearly orthogonal to the ablation: the cosine between each head's trained \(\Delta W_o\) columns and the
+ablation direction (\(-W_o\)) is \(\approx0\). \(\|\Delta\|/\|W\|\) is 3--4\,\%, and the offsets need ranks 31--76
+to hold 90\,\% of their energy. Training found a different mechanism from ``turn the heads down''. \textbf{(3)}
+Because the two mechanisms are different, they add. Offsets plus halved heads beat either one alone, and their
+clean-text effects partly cancel (signed \(-0.015\), absolute 0.034). \textbf{(4)} No neuron-only edit beats
+\loopsone. Zeroing the top 256 loop neurons removes loops but costs as much as zeroing the whole heads, and learned
+masks are worse than the trained offsets. Neuron edits are useful only as a small \emph{addition} (\cref{sec:held8}).
+
+\subsection{Eight held-out loop contexts}
+\label{sec:held8}
+Two contexts are too few to choose between close candidates. We rendered 48 more contexts from the two held-out
+tasks (24 turns each) and screened them with 8 samples of 300 tokens. Six looped in at least 2 of 8 samples, with
+the twelve heads zeroed breaking every one of them (0 or 1 of 8). Together with the two original held-out contexts
+this gives an evaluation set of 8 contexts (28k--92k tokens). Six of them come from one \texttt{valibot} session. We
+evaluated 9 candidates at 16 samples (\cref{tab:held8}), then confirmed the two best at 64 samples
+(\cref{fig:held8}).
+
+\begin{table}[t]
+\centering\small
+\caption{Candidates on the 8 held-out loop contexts. Top: 16 samples \(\times\) 600 tokens per context. Bottom:
+confirmation at 64 samples. Cost as in \cref{tab:variants}.}
+\label{tab:held8}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Edit (16 samples per context) & Mean loop rate (\%) & Cost \\
+\midrule
+unmodified & 78.9 & 0 \\
+neuron loop top-64 \(\times0.5\) & 73.4 & 0.070 \\
+neuron loop top-16 off & 58.6 & 0.014 \\
+trained offsets & 38.3 & 0.077 \\
+trained + neuron loop top-16 \(\times0.5\) & 32.0 & 0.082 \\
+trained + heads \(\times0.5\) (\loopsone) & 29.7 & 0.034 \\
+trained + neuron loop top-16 off & 22.7 & 0.071 \\
+trained + neuron ratio top-16 off & 22.7 & 0.098 \\
+\textbf{trained + heads \(\times0.5\) + loop top-16 off (\loopstwo)} & \textbf{21.1} & \textbf{0.031} \\
+\midrule
+\multicolumn{3}{@{}l}{\emph{Confirmation, 64 samples per context}} \\
+\loopsone & 30.3 & 0.034 \\
+\textbf{\loopstwo} & \textbf{20.9} & \textbf{0.031} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=\linewidth, height=5.0cm,
+  ybar, bar width=7pt,
+  ymin=0, ymax=112, ylabel={Loop rate (\%)}, ylabel style={font=\small},
+  symbolic x coords={oxvg-0,valibot-0,oxvg \#404,valibot \#122,valibot \#134,valibot \#145,valibot \#151,valibot \#160},
+  xtick=data, xticklabel style={font=\scriptsize, rotate=20, anchor=north east},
+  yticklabel style={font=\scriptsize},
+  legend style={font=\scriptsize, at={(0.5,1.02)}, anchor=south, legend columns=3, draw=none},
+  legend image code/.code={\draw[#1] (0cm,-0.1cm) rectangle (0.25cm,0.1cm);},
+  ymajorgrids, grid style={black!8}, enlarge x limits=0.07,
+]
+\addplot[fill=cGrey!60, draw=black!60] coordinates {(oxvg-0,62.5) (valibot-0,50.0) (oxvg \#404,87.5) (valibot \#122,93.8) (valibot \#134,93.8) (valibot \#145,100) (valibot \#151,100) (valibot \#160,43.8)};
+\addplot[fill=cA!70, draw=cA!70!black] coordinates {(oxvg-0,3.1) (valibot-0,17.2) (oxvg \#404,4.7) (valibot \#122,7.8) (valibot \#134,25.0) (valibot \#145,76.6) (valibot \#151,100) (valibot \#160,7.8)};
+\addplot[fill=cB, draw=cB!70!black] coordinates {(oxvg-0,0) (valibot-0,7.8) (oxvg \#404,0) (valibot \#122,0) (valibot \#134,10.9) (valibot \#145,56.2) (valibot \#151,82.8) (valibot \#160,9.4)};
+\legend{unmodified (16 samples), \loopsone{} (64), \loopstwo{} (64)}
+\end{axis}
+\end{tikzpicture}
+\caption{Per-context loop rates on the 8 held-out contexts. \loopstwo{} is lower than \loopsone{} on 7 of 8
+(exact sign test, two-sided \(p=0.07\)). Two contexts (\#145, \#151) resist every edit; see \cref{sec:selfpoison}.}
+\label{fig:held8}
+\end{figure}
+
+\loopstwo{} lowers the mean loop rate from 78.9\,\% to 20.9\,\% and costs slightly less than \loopsone. The 16 zeroed
+neurons help only in combination: alone they reach 58.6\,\%. The improvement over \loopsone{} holds on 7 of 8
+contexts at 64 samples. The exception is \#160, at 7.8\,\% against 9.4\,\%. With 8 contexts from 2 tasks, this is
+suggestive, not settled.
+
+\subsection{Early drift}
+\label{sec:drift}
+The loop rate counts only full loops. In the \texttt{valibot} session the model's reasoning drifts for dozens of turns
+before it loops: from about turn 34, chains of the form \emph{``--- the X --- the Y''} become steadily denser. We
+measured the 14 turns from 34 to 116 at 16 samples \(\times\) 600 tokens (224 samples per edit). We report the loop
+rate, a \emph{near-loop} rate (a unit repeated 3 times) and the frequency of the marker \emph{``\,--- the\,''}.
+
+\begin{table}[h]
+\centering\small
+\caption{Early drift in the held-out \texttt{valibot} session, turns 34--116 (224 samples per edit).}
+\label{tab:drift}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Edit & Loop & Near-loop & rep\(_4\) & ``--- the'' per 600 tokens \\
+\midrule
+unmodified & 2.7\,\% & 6.2\,\% & 0.141 & 12.40 \\
+\loopsone & 0.4\,\% & 1.8\,\% & 0.106 & 5.77 \\
+\loopstwo & 0.0\,\% & 0.4\,\% & 0.101 & 5.11 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+Both patches more than halve the drift marker on contexts that the \emph{unmodified} model wrote. In a real session
+the patched model would write its own, less drifted, history. Whether that compounds over a whole session can only
+be measured by end-to-end agent runs (\cref{sec:deepswe}).
+
+\subsection{Served model}
+\label{sec:served}
+Every result above edits weights in memory inside the research harness. We also checked the shipped artefact. The
+patched file differs from the original in exactly the 10 slices: all 1,244 tensors were compared, and each slice
+equals the adapter's values. \loopstwo{} differs from \loopsone{} only in the 16 columns. The \loopstwo{} image
+refuses the original model (exit code 2) and serves the patched one, with the same hardened flags as production.
+Through the server's \texttt{/v1/completions}, \texttt{valibot-0} loops in 2 of 32 samples (6\,\%), against 5 of 64
+(8\,\%) in the harness and about 50\,\% unmodified.
+
+\subsection{End-to-end: DeepSWE with the patched model}
+\label{sec:deepswe}
+The final test is whether the patch helps an agent finish tasks. We re-ran all 106 DeepSWE tasks with
+\loopstwo, using the same agent (Pi 0.83.0 with our 8 harness fixes), the same server code, the same 4 concurrent
+trials and no agent time limit. \Cref{tab:deepswe} compares the two runs.
+
+\begin{table}[t]
+\centering\small
+\caption{DeepSWE (106 tasks), unmodified model against \loopstwo.}
+\label{tab:deepswe}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+ & Unmodified & \loopstwo \\
+\midrule
+Solved & 36 / 106 (34.0\,\%) & \phs{N} / 106 \\
+\quad solved by both / only this model & \phs{N} / \phs{N} & \phs{N} / \phs{N} \\
+\quad McNemar exact test & \multicolumn{2}{c}{\phs{p}} \\
+Replies cut at the 32,768-token limit & 45 / 24,970 & \phs{N} \\
+Tasks with a degenerate loop (rep\(_4>0.5\)) & 7 / 106 (6.6\,\%) & \phs{N} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+\ph{interpretation of the DeepSWE comparison}
+A Docker change
+between the two runs deleted the task images, and they were rebuilt from the same Dockerfiles with fresh package
+downloads, so system packages may differ slightly between the runs.
+
+% ==================================================================== 7 ANALYSIS
+\section{Analysis}
+\label{sec:analysis}
+
+\paragraph{Self-poisoned contexts.}
+\label{sec:selfpoison}
+Two held-out contexts, \texttt{valibot} \#145 and \#151, stay at 56--83\,\% under every edit, the full ablation
+included. They are not fresh loop onsets. These contexts carry the model's own earlier reasoning: \#151 holds 25
+reasoning blocks, which contain the marker \emph{``\,--- the\,''} 6,450 times. Before turn 50 of the same session,
+the marker occurs fewer than 100 times. The loop rate across the session tracks this density. A context that is
+already full of the repetition invites copying through every route the model has, not only the twelve heads. An
+edit cannot undo a poisoned context. It can only keep the context from being poisoned in the first place, which is
+what \cref{sec:drift} measures.
+
+\paragraph{Why global attention, and why the end of the core?}
+Layers 17 and 23 are the last global-attention layer of the looped core and the last layer of the model. A copy
+mechanism that drives a repetition must find the earlier occurrence of the current unit anywhere in a 30k--92k-token
+context, and only global layers can do that. That the effect needs a group of heads, not any single head, fits a
+distributed copy circuit better than a single induction head~\citep{olsson2022induction}. We have not traced the
+circuit beyond this localisation.
+
+\paragraph{Unexplained positive costs.}
+Some ablations make the clean contexts \emph{more} likely. Zeroing \Lh{17}{12--17} gives \(+0.149\), and zeroing
+layer~0's attention \(+0.347\), re-measured per context at \(+0.65\) to \(-0.03\). The control has the right sign and
+scale, and every baseline repeats exactly, but we cannot explain these values. We therefore read single signed costs
+as relative, not as evidence that an edit is harmless. This is why repair candidates are ranked by absolute cost.
+
+% ==================================================================== 8 LIMITATIONS
+\section{Limitations}
+\label{sec:limitations}
+
+\paragraph{Context length: tested to 131,072 tokens, not to the trained 1,048,576.}
+Every experiment in this report, parity, ablations, training, evaluation and agent runs alike, ran on one NVIDIA
+RTX~5090 with 32\,GB. On that card the served window is 131,072 tokens (prompt plus output). The KV pool beside the
+weights holds 183,918 tokens, 1.40 windows. The model was trained for 1,048,576 tokens, so we tested one eighth of
+its range. Concretely:
+\begin{itemize}[leftmargin=1.5em]
+  \item Attention parity is measured to 90,112 tokens, where it is flat by position. Beyond that it is unmeasured.
+  \item All loop prompts and held-out contexts are 28k--92k tokens long. Training contexts reach about 95k.
+  \item Layers 17 and 23 are global-attention layers with a query scaling that grows logarithmically with position
+  past 8,192 tokens. Our offsets change exactly those layers' query, sink and relative-position projections. How
+  the patched heads behave at 200k--1M tokens, where the log scaling is several times larger than anything we
+  trained or evaluated on, is unknown. The patch could be less effective there, or it could cause harm that our cost
+  metric never saw.
+  \item The agent harness compacts its context at about 94k tokens, so the end-to-end runs never approach the window.
+\end{itemize}
+Testing at the full context needs a GPU with substantially more memory, such as the B200 plan the server defines
+but which we have never run. \par\noindent\ph{long-context evaluation, if run}
+
+\paragraph{Small evaluation sets.}
+Loop rates rest on 9 localisation prompts from 7 tasks and 8 held-out contexts from 2 tasks, 6 of them from a
+single \texttt{valibot} session. Samples within a context are not independent of the context, so pooled binomial
+intervals would overstate precision, and we report none. The \loopstwo{} versus \loopsone{} comparison is 7 of 8
+contexts (\(p=0.07\)).
+
+\paragraph{One sampling configuration.}
+All measurements use the maker's temperature 1.0 and the default effort (high, 0.9). We did not study the loop rate
+at other temperatures or efforts, and the patch was not trained for them.
+
+\paragraph{Limited capability check after patching.}
+Harm is measured as log-probability on 8 clean agent contexts and, end to end, by the DeepSWE run (\cref{sec:deepswe}). We
+did not re-run SWE-bench Verified or any non-agentic benchmark (knowledge, math, vision) on the patched model.
+\par\noindent\ph{post-patch benchmark results, if run}
+
+\paragraph{The cost metric has unexplained positive values} (\cref{sec:analysis}).
+
+\paragraph{The localisation is coarse.}
+We searched layers, then 6-head groups aligned to head indices (0--5, 6--11, \ldots), only in the three layers that
+passed the screen. A group that straddles our boundaries, or heads in layers that did not pass the screen, could
+also contribute. Layer-level edits act on all three core passes together. We did not localise by pass in the final
+sweep, because a weight patch cannot target one pass.
+
+\paragraph{Exactness is per operation, not bit identity with training.}
+The maker's training code is not public. We claim per-operation parity within the noise floor of two independent
+references (\cref{sec:parity}). We do not claim bit identity with the training run.
+
+\paragraph{Hardware and infrastructure.}
+Only the RTX~5090 plan has run. The B200 and RTX PRO 6000 plans are derived, not executed. Five GPU watchdog resets
+(Xid 8) interrupted the layer sweep. Each prompt's rate is saved as it is measured and seeds are fixed per request,
+so a restart repeats at most one prompt with identical results. The DeepSWE re-run uses rebuilt task images
+(\cref{sec:deepswe}).
+
+% ==================================================================== 9 CONCLUSION
+\section{Conclusion}
+\label{sec:conclusion}
+Inkling-2-Mini's reasoning loops are a property of its released weights, and they are concentrated: twelve of 576
+attention heads, in the last global layer of the looped core and the model's final layer, carry most of the behaviour
+across seven unrelated coding tasks. A 22.2\,MB patch of those heads' weights, trained to imitate the ablated model
+at loop onsets and to leave clean text alone, cuts held-out loop rates from 78.9\,\% to 20.9\,\% at a clean-text
+cost of 0.031 nats per token. It installs without code changes into a serving stack that is itself held to the
+maker's numerics. \ph{one-sentence DeepSWE outcome} The two main open
+questions are the patch's behaviour beyond 131,072 tokens and its effect on whole agent sessions.
+
+\paragraph{Code, weights and data availability.}
+Everything needed to reproduce this report is public under Apache-2.0:
+\begin{itemize}[leftmargin=1.5em]
+  \item \textbf{Repository:} \url{https://github.com/NatanFreeman/inkling-2-mini-loops}. It holds the \loopstwo{}
+  and \loopsone{} adapters and their installer (\texttt{tools/loops-adapter/}), the trained offsets, the loop study's
+  code and every raw result (\texttt{tests/loops/}), the 44 vLLM patches and the offline image build
+  (\texttt{serve/}), the parity and server tests, the benchmark harnesses, and this report's source.
+  \item \textbf{Server images:} \url{https://hub.docker.com/r/natanfreeman/inkling-2-mini-vllm}, tags
+  \texttt{a24a5cf80a7e954a} (original model), \texttt{a24a5cf80a7e954a-loops2} and
+  \texttt{a24a5cf80a7e954a-loops1} (patched models).
+  \item \textbf{Base weights:} \texttt{thinkingmachines/Inkling-2-Mini} on Hugging Face, revision \texttt{c9d0283}.
+\end{itemize}
+\Cref{app:hashes} lists the hashes of every artefact.
+
+% ==================================================================== REFERENCES
+\begingroup
+\small
+\begin{thebibliography}{99}
+\setlength{\itemsep}{1pt}
+
+\bibitem{inkling2card}
+Thinking Machines.
+\newblock Inkling-2-Mini model card.
+\newblock Hugging Face, \texttt{thinkingmachines/Inkling-2-Mini}, revision \texttt{c9d0283}, 2026.
+
+\bibitem{holtzman2020curious}
+A.~Holtzman, J.~Buys, L.~Du, M.~Forbes, and Y.~Choi.
+\newblock The curious case of neural text degeneration.
+\newblock In \emph{ICLR}, 2020.
+
+\bibitem{xu2022learning}
+J.~Xu, X.~Liu, J.~Yan, D.~Cai, H.~Li, and J.~Li.
+\newblock Learning to break the loop: Analyzing and mitigating repetitions for neural text generation.
+\newblock In \emph{NeurIPS}, 2022.
+
+\bibitem{welleck2020unlikelihood}
+S.~Welleck, I.~Kulikov, S.~Roller, E.~Dinan, K.~Cho, and J.~Weston.
+\newblock Neural text generation with unlikelihood training.
+\newblock In \emph{ICLR}, 2020.
+
+\bibitem{olsson2022induction}
+C.~Olsson, N.~Elhage, N.~Nanda, et~al.
+\newblock In-context learning and induction heads.
+\newblock \emph{Transformer Circuits Thread}, 2022.
+
+\bibitem{michel2019sixteen}
+P.~Michel, O.~Levy, and G.~Neubig.
+\newblock Are sixteen heads really better than one?
+\newblock In \emph{NeurIPS}, 2019.
+
+\bibitem{voita2019analyzing}
+E.~Voita, D.~Talbot, F.~Moiseev, R.~Sennrich, and I.~Titov.
+\newblock Analyzing multi-head self-attention: Specialized heads do the heavy lifting, the rest can be pruned.
+\newblock In \emph{ACL}, 2019.
+
+\bibitem{meng2022locating}
+K.~Meng, D.~Bau, A.~Andonian, and Y.~Belinkov.
+\newblock Locating and editing factual associations in {GPT}.
+\newblock In \emph{NeurIPS}, 2022.
+
+\bibitem{wang2023interpretability}
+K.~Wang, A.~Variengien, A.~Conmy, B.~Shlegeris, and J.~Steinhardt.
+\newblock Interpretability in the wild: A circuit for indirect object identification in {GPT-2} small.
+\newblock In \emph{ICLR}, 2023.
+
+\bibitem{syed2023attribution}
+A.~Syed, C.~Rager, and A.~Conmy.
+\newblock Attribution patching outperforms automated circuit discovery.
+\newblock \emph{arXiv:2310.10348}, 2023.
+
+\bibitem{hinton2015distilling}
+G.~Hinton, O.~Vinyals, and J.~Dean.
+\newblock Distilling the knowledge in a neural network.
+\newblock \emph{arXiv:1503.02531}, 2015.
+
+\bibitem{hu2022lora}
+E.~J. Hu, Y.~Shen, P.~Wallis, Z.~Allen-Zhu, Y.~Li, S.~Wang, L.~Wang, and W.~Chen.
+\newblock {LoRA}: Low-rank adaptation of large language models.
+\newblock In \emph{ICLR}, 2022.
+
+\bibitem{dehghani2019universal}
+M.~Dehghani, S.~Gouws, O.~Vinyals, J.~Uszkoreit, and {\L}.~Kaiser.
+\newblock Universal transformers.
+\newblock In \emph{ICLR}, 2019.
+
+\bibitem{geiping2025recurrent}
+J.~Geiping, S.~McLeish, N.~Jain, J.~Kirchenbauer, S.~Singh, B.~R. Bartoldson, B.~Kailkhura, A.~Bhatele, and T.~Goldstein.
+\newblock Scaling up test-time compute with latent reasoning: A recurrent depth approach.
+\newblock \emph{arXiv:2502.05171}, 2025.
+
+\bibitem{rouhani2023microscaling}
+B.~D. Rouhani, R.~Zhao, A.~More, et~al.
+\newblock Microscaling data formats for deep learning.
+\newblock \emph{arXiv:2310.10537}, 2023.
+
+\bibitem{kwon2023vllm}
+W.~Kwon, Z.~Li, S.~Zhuang, Y.~Sheng, L.~Zheng, C.~H. Yu, J.~E. Gonzalez, H.~Zhang, and I.~Stoica.
+\newblock Efficient memory management for large language model serving with {PagedAttention}.
+\newblock In \emph{SOSP}, 2023.
+
+\bibitem{jimenez2024swebench}
+C.~E. Jimenez, J.~Yang, A.~Wettig, S.~Yao, K.~Pei, O.~Press, and K.~Narasimhan.
+\newblock {SWE-bench}: Can language models resolve real-world {GitHub} issues?
+\newblock In \emph{ICLR}, 2024.
+
+\bibitem{deepswe}
+DeepSWE benchmark (113 tasks), run with the Harbor 0.27.0 harness.
+\newblock \ph{full citation}.
+
+\end{thebibliography}
+\endgroup
+
+% ==================================================================== APPENDIX
+\clearpage
+\appendix
+\section{The vLLM patch series}
+\label{app:patches}
+{\sloppy All patches apply in order to vLLM main at commit \texttt{94e09ea83}, as shipped by the official
+\texttt{vllm/vllm-openai} nightly image of that commit (vLLM \texttt{0.34.1rc1.dev353}). Patches 01--03 of the earlier
+series, the Inkling~2 model code back-ported to v0.34.0, are no longer needed because main ships the model.
+\texttt{SHA256SUMS} pins every touched file before and after. Image tag \texttt{a24a5cf80a7e954a}.\par}
+
+{\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}r>{\raggedright\arraybackslash\ttfamily}p{0.34\linewidth}>{\raggedright\arraybackslash}p{0.56\linewidth}@{}}
+\caption{Every patch in the series, with its purpose.}\label{tab:patches}\\
+\toprule
+\# & \normalfont Name & What it does \\
+\midrule
+\endfirsthead
+\toprule
+\# & \normalfont Name & What it does \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+04 & vllm-\allowbreak serves-\allowbreak inkling-\allowbreak by-\allowbreak its-\allowbreak gpu & \texttt{vllm serve} alone is the Inkling server: refuses arguments and settings that could leak content, chooses its plan by its GPU, checks the container, TLS and model. \\
+05 & media-\allowbreak in-\allowbreak request-\allowbreak only & Images arrive as data URLs; any other URL is a 400 before anything is fetched. \\
+06 & kv-\allowbreak scope-\allowbreak required & \texttt{kv\_scope} on every generation request; one request in flight per line of work (409); unsalted requests get a private salt. \\
+07 & load-\allowbreak balancer-\allowbreak stats & The load balancer's statistics (schemas 6, 7, 8) at three routes. \\
+08 & load-\allowbreak balancer-\allowbreak stats-\allowbreak cpu-\allowbreak tier & The CPU KV tier in the statistics. \\
+09 & request-\allowbreak fields-\allowbreak served-\allowbreak or-\allowbreak refused & Fields that would change what the model is shown (prompt truncation included) are refused by name. \\
+10 & logs-\allowbreak and-\allowbreak answers-\allowbreak without-\allowbreak request-\allowbreak values & No log line or answer repeats a model name the caller sent. \\
+11 & kv-\allowbreak scope-\allowbreak kind-\allowbreak and-\allowbreak parent & A request may state its line's kind and parent. \\
+12 & inkling-\allowbreak tool-\allowbreak calls-\allowbreak read-\allowbreak strictly & A finished tool call is exactly the renderer's object, or a retryable error; a call cut by \texttt{max\_tokens} ends \texttt{length}. \\
+13 & engine-\allowbreak live-\allowbreak keep-\allowbreak alive & SSE keep-alives every 5\,s while the engine is alive. \\
+14 & context-\allowbreak authority & Prompt must leave room for output; every context refusal carries exact counts. \\
+15 & no-\allowbreak core-\allowbreak in-\allowbreak any-\allowbreak process & Every process: dump filter 0, core limit 0, not dumpable, verified, or it stops. \\
+16 & watchdogs & A hung engine or stalled API loop ends the server for its restart policy. \\
+17 & kv-\allowbreak scope-\allowbreak retention & A finished turn stays resumable to its last aligned position in all twelve KV groups, conv tails included. \\
+18 & load-\allowbreak balancer-\allowbreak stats-\allowbreak lines-\allowbreak at-\allowbreak rest & Lines named by the SHA-256 of their \texttt{kv\_scope}; lines at rest listed; cached blocks counted by hash. \\
+19 & answers-\allowbreak quote-\allowbreak no-\allowbreak input & A refused request's 400 repeats nothing it sent. \\
+20 & messages-\allowbreak thinking-\allowbreak only-\allowbreak when-\allowbreak asked & Messages API returns thinking only when asked for. \\
+21 & request-\allowbreak bodies-\allowbreak and-\allowbreak media-\allowbreak work-\allowbreak bounded & Bodies over a whole window's worth are a 413; in-flight bodies and media decoding bounded. \\
+22 & failures-\allowbreak told-\allowbreak by-\allowbreak their-\allowbreak cause & Tracebacks are types and frames, never messages. \\
+23 & answers-\allowbreak and-\allowbreak ids-\allowbreak of-\allowbreak the-\allowbreak servers-\allowbreak own & Exception answers have no words; ids are the server's own. \\
+24 & served-\allowbreak routes & Only the served routes are mounted. \\
+25 & grammars-\allowbreak read-\allowbreak and-\allowbreak compiled-\allowbreak in-\allowbreak helpers & A caller's grammar is compiled in killable helper processes. \\
+26 & reasoning-\allowbreak fields & OpenRouter's reasoning object; hidden reasoning never constrains token 0. \\
+27 & model-\allowbreak files-\allowbreak hashed-\allowbreak at-\allowbreak every-\allowbreak start & Every start hashes the 12 model files against the pinned manifest. \\
+28 & grammar-\allowbreak refused-\allowbreak before-\allowbreak the-\allowbreak answer-\allowbreak begins & A refused grammar is the HTTP status of a streamed request too. \\
+29 & media-\allowbreak hashed-\allowbreak under-\allowbreak cache-\allowbreak salt & Media caches are per cache salt. \\
+30 & json-\allowbreak structure-\allowbreak bounded & Too many JSON objects/arrays for the window is a 413 before parsing. \\
+31 & grammar-\allowbreak helpers-\allowbreak measured-\allowbreak by-\allowbreak resident-\allowbreak memory & Grammar helpers bounded by resident memory. \\
+32 & messages-\allowbreak as-\allowbreak tml-\allowbreak reads-\allowbreak them & Messages bodies converted exactly as the maker's reader converts them. \\
+33 & runner-\allowbreak limits-\allowbreak checked-\allowbreak before-\allowbreak the-\allowbreak engine & Oversized logit-bias / allowed-token / stop lists are a 400, not a dead engine. \\
+34 & pictures-\allowbreak read-\allowbreak as-\allowbreak tml-\allowbreak reads-\allowbreak them & Pictures decoded as the maker's renderer decodes them. \\
+35 & picture-\allowbreak containers-\allowbreak bounded & Pathological PNG/GIF containers refused before decoding. \\
+36 & rtx-\allowbreak 5090-\allowbreak prefill-\allowbreak cap & On the RTX~5090, prefill capped at 640 tokens per step beside other requests. \\
+37 & callers-\allowbreak stops-\allowbreak end-\allowbreak a-\allowbreak turn-\allowbreak only-\allowbreak in-\allowbreak the-\allowbreak answer & Stop ids and strings act only in the visible answer. \\
+38 & a-\allowbreak cut-\allowbreak answer-\allowbreak goes-\allowbreak on & \texttt{edk\_resume}: a cut answer continues under its id on any server of the same build. \\
+39 & images-\allowbreak of-\allowbreak the-\allowbreak cards-\allowbreak whole-\allowbreak range & Images up to 4,096 pixels per side (main refused over 2,704 tokens). \\
+40 & a-\allowbreak requests-\allowbreak memory-\allowbreak is-\allowbreak one-\allowbreak budget & Bodies, pictures and pixels draw on one memory budget. \\
+41 & kv-\allowbreak cache-\allowbreak is-\allowbreak bfloat16-\allowbreak or-\allowbreak no-\allowbreak server & Inkling's attention refuses any quantized KV cache. \\
+42 & a-\allowbreak call-\allowbreak cut-\allowbreak by-\allowbreak its-\allowbreak length-\allowbreak ends-\allowbreak length & An answer cut inside a tool call ends \texttt{length} on every path, never a 500. \\
+43 & inkling2-\allowbreak text-\allowbreak is-\allowbreak encoded-\allowbreak by-\allowbreak tmls-\allowbreak tokenizer & Text encoded by the maker's tokenizer (1,909/1,909 real prompts identical, from 814). \\
+44 & cache-\allowbreak salt-\allowbreak from-\allowbreak a-\allowbreak shared-\allowbreak prefix & A salt may share the KV of a published public prefix only. \\
+45 & a-\allowbreak responses-\allowbreak tool-\allowbreak is-\allowbreak its-\allowbreak declaration-\allowbreak and-\allowbreak each-\allowbreak has-\allowbreak one-\allowbreak recipient & Ambiguous Responses tools are a 400; calls to undeclared tools are retried. \\
+46 & one-\allowbreak compiled-\allowbreak grammar-\allowbreak for-\allowbreak a-\allowbreak requests-\allowbreak choices & A request's \(n>1\) choices share one helper-compiled grammar. \\
+47 & load-\allowbreak balancer-\allowbreak stats-\allowbreak groups-\allowbreak read-\allowbreak by-\allowbreak manager-\allowbreak on-\allowbreak main & Statistics read KV groups by manager on vLLM main. \\
+\end{longtable}
+}
+
+\section{Full layer screen}
+\label{app:screen}
+
+\begin{table}[h]
+\centering\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\caption{Layer screen (9 prompts, 32 samples \(\times\) 400 tokens; baseline 61.8\,\%). Loop rate (\%) and signed
+cost (nats per token on 8 clean contexts) with the layer's attention or MoE output zeroed on all passes. G marks a
+global-attention layer and C a core layer (3 passes).}
+\label{tab:screen-full}
+\begin{tabular}{@{}lrrrr@{\hspace{2.2em}}lrrrr@{}}
+\toprule
+Layer & Attn & cost & MoE & cost & Layer & Attn & cost & MoE & cost \\
+\midrule
+0 & 71.5 & \(+0.347\) & 62.5 & \(+0.099\) & 12 C & 66.0 & \(+0.133\) & 54.5 & \(+0.077\) \\
+1 & 62.2 & \(-0.001\) & 59.7 & \(+0.002\) & 13 C & 67.0 & \(-0.034\) & 54.5 & \(-0.079\) \\
+2 & 62.8 & \(+0.008\) & 62.8 & \(+0.042\) & 14 C & 68.1 & \(+0.016\) & 59.4 & \(+0.501\) \\
+3 & 64.9 & \(+0.032\) & 66.3 & \(+0.003\) & 15 C & 70.5 & \(-0.127\) & 64.9 & \(+0.242\) \\
+4 & 64.2 & \(+0.035\) & 63.2 & \(-0.002\) & 16 C & 71.9 & \(+0.679\) & 66.3 & \(+0.499\) \\
+5 G & 70.1 & \(+0.061\) & 61.1 & \(+0.014\) & \textbf{17 GC} & \textbf{4.5} & \(-0.649\) & 52.8 & \(-0.175\) \\
+6 C & 53.5 & \(+0.190\) & 52.8 & \(+0.013\) & 18 & 73.6 & \(-0.004\) & 67.7 & \(-0.008\) \\
+7 C & 65.3 & \(+0.072\) & 59.7 & \(-0.001\) & 19 & 66.7 & \(-0.051\) & 62.2 & \(-0.031\) \\
+8 C & 68.4 & \(+0.037\) & 60.8 & \(+0.052\) & 20 & 71.2 & \(-0.120\) & 69.4 & \(-0.033\) \\
+9 C & 63.5 & \(+0.060\) & 57.6 & \(+0.018\) & 21 & 61.5 & \(-0.033\) & 66.3 & \(+0.015\) \\
+10 C & 60.1 & \(+0.053\) & 59.7 & \(+0.073\) & 22 & 61.8 & \(+0.110\) & 66.0 & \(-0.345\) \\
+11 GC & 46.9 & \(+0.431\) & 63.5 & \(-0.056\) & \textbf{23 G} & \textbf{6.6} & \(-1.252\) & 48.3 & \(-0.333\) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Artefacts and hashes}
+\label{app:hashes}
+
+\begin{table}[h]
+\centering\scriptsize
+\caption{SHA-256 of every shipped artefact.}
+\label{tab:hashes}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.33\linewidth}l@{}}
+\toprule
+Artefact & SHA-256 / identifier \\
+\midrule
+Base model file (\texttt{model-00001-of-00001.safetensors}, rev.\ \texttt{c9d0283}) & {\tiny\texttt{65e60f51aa1284d4fb022584908c315270334d991828bb774af60584523539d1}} \\
+\loopstwo{} adapter (22.2\,MB) & {\tiny\texttt{490727f1113a1ebd94f23202de59d715dcc6030c498fa1b7efe7e7d37dae775f}} \\
+Model file patched with \loopstwo & {\tiny\texttt{9f20ed99fb28ccaa44697350e1fba7529baf9bb1d290c47a387cbffa6363304a}} \\
+\loopsone{} adapter & {\tiny\texttt{cf9cff7653fd5f590ec11678eb13d3ea2634baf23696bdd414ce7ca50a114620}} \\
+Model file patched with \loopsone & {\tiny\texttt{4022e32d49e0b2f18e1824a2ac50e087f3cd9109547ec50c0e3d90b6bf174640}} \\
+Trained offsets (run1, epoch 3) & {\tiny\texttt{c79d36121a84baa60ab5d31068fe121016ec55bad5d1b70c10ca8702a4b7fad8}} \\
+vLLM base & main \texttt{94e09ea83}, nightly image \\
+Server image (patches 04--47) & \texttt{natanfreeman/inkling-2-mini-vllm:a24a5cf80a7e954a} (\texttt{-loops2}, \texttt{-loops1}) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}

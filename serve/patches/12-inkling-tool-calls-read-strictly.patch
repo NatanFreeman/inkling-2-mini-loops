@@ -1,0 +1,77 @@
+diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -1052,12 +1052,20 @@ class OpenAIServingChat(GenerateBaseServing):
+                 logprobs = None
+ 
+             if parser is not None:
+-                reasoning, content, tool_calls = parser.parse(
+-                    output.text,
+-                    request,
+-                    enable_auto_tools=self.enable_auto_tools,
+-                    model_output_token_ids=token_ids,
+-                )
++                try:
++                    reasoning, content, tool_calls = parser.parse(
++                        output.text,
++                        request,
++                        enable_auto_tools=self.enable_auto_tools,
++                        model_output_token_ids=token_ids,
++                    )
++                except GenerationError:
++                    # An answer the client's own max_tokens cut inside a tool call ends `length`, as the limit
++                    # asked, with no call (D26: the length stop takes precedence over a call it cut). Any other
++                    # unreadable call is the GenerationError the client retries.
++                    if output.finish_reason != "length":
++                        raise
++                    reasoning, content, tool_calls = None, None, []
+                 suppress_metadata = not request.include_reasoning and parser is not None
+                 total_reasoning_tokens += parser.count_reasoning_tokens(token_ids)
+                 if suppress_metadata:
+diff --git a/vllm/parser/inkling.py b/vllm/parser/inkling.py
+--- a/vllm/parser/inkling.py
++++ b/vllm/parser/inkling.py
+@@ -114,9 +114,11 @@ def _inkling_arg_converter(raw_args: str, partial: bool) -> str:
+     `extract_json_member_object` returns a prefix-stable verbatim
+     substring, which the engine's argument-delta diffing requires.
+     """
++    if not partial:
++        _check_tool_call_payload(raw_args)
+     span = extract_json_member_object(raw_args, "args")
+     if span is None:
+-        # No args value yet (streaming) or none at all (treat as empty).
++        # No args value yet (streaming); a finished call always has one (checked above).
+         return "" if partial else "{}"
+     return span
+ 
+@@ -182,6 +184,30 @@ def _inkling_arg_value_extender(raw_args: str) -> ArgValueExtender | None:
+     return extend
+ 
+ 
++def _check_tool_call_payload(raw: str) -> None:
++    """A finished tool call is exactly the object the renderer writes, `{"name": <string>, "args": <object>}`,
++    complete: anything else (cut short, not JSON, args missing or not an object, other keys) is an unreadable call,
++    a GenerationError the client retries, never a call silently given empty or broken arguments (D26; the
++    reference's D20/D22, and TML's own Rust parser, which errors on an incomplete Inkling tool call). The error
++    says what was wrong, never the payload."""
++    from vllm.exceptions import GenerationError
++
++    try:
++        value = json.loads(raw)
++    except ValueError:
++        raise GenerationError(
++            "the model wrote a tool call that is not complete JSON (cut short or malformed): ask again"
++        ) from None
++    if not isinstance(value, dict) or set(value) != {"name", "args"}:
++        raise GenerationError(
++            "the model wrote a tool call that is not {\"name\": ..., \"args\": {...}}: ask again"
++        )
++    if not isinstance(value["name"], str) or not value["name"]:
++        raise GenerationError("the model wrote a tool call without a name: ask again")
++    if not isinstance(value["args"], dict):
++        raise GenerationError("the model wrote a tool call whose args are not a JSON object: ask again")
++
++
+ @functools.cache
+ def inkling_config() -> ParserEngineConfig:
+     terminals = {

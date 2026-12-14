@@ -1,0 +1,413 @@
+diff --git a/vllm/entrypoints/generate/base/serving.py b/vllm/entrypoints/generate/base/serving.py
+--- a/vllm/entrypoints/generate/base/serving.py
++++ b/vllm/entrypoints/generate/base/serving.py
+@@ -252,7 +252,7 @@ class GenerateBaseServing(BaseServing, BeamSearchOnlineMixin):
+             )
+         kind, parent = check_kind(request, scope)
+         line = line_of_work(request.cache_salt, scope)
+-        LINE_KINDS.note(line, kind, None if parent is None else line_of_work(request.cache_salt, parent))
++        LINE_KINDS.note(line, scope, kind, parent)
+         return line
+ 
+     @staticmethod
+diff --git a/vllm/entrypoints/kv_scope.py b/vllm/entrypoints/kv_scope.py
+--- a/vllm/entrypoints/kv_scope.py
++++ b/vllm/entrypoints/kv_scope.py
+@@ -83,28 +83,37 @@ KINDS = ("agent", "subagent", "fork", "oneshot")
+ MAX_LINES_KNOWN = 65536
+ 
+ 
++def scope_digest(scope: str) -> str:
++    """How the statistics name a kv_scope: the SHA-256 (hex) of its UTF-8 bytes, which a load balancer computes from
++    the ID it routes (ref D83.3)."""
++    return hashlib.sha256(scope.encode("utf-8", "surrogatepass")).hexdigest()
++
++
+ class LineKinds:
+-    """Each line of work's stated kind and parent line, kept in this API process for the statistics (D20): each
+-    request of a line says the same, one that says nothing keeps what was said, the oldest known line forgotten
+-    first past MAX_LINES_KNOWN. Nothing here changes what is cached or answered."""
++    """Each line of work's kv_scope (by its digest), stated kind and parent kv_scope (by its digest), kept in this API
++    process for the statistics (D20): each request of a line says the same, one that says nothing keeps what was
++    said, the least recently seen line forgotten first past MAX_LINES_KNOWN (the engine then counts it, unlisted).
++    Nothing here changes what is cached or answered."""
+ 
+     def __init__(self) -> None:
+         from collections import OrderedDict
+ 
+-        self._lines: OrderedDict[str, tuple[str, str | None]] = OrderedDict()
++        self._lines: OrderedDict[str, tuple[str, str, str | None]] = OrderedDict()
+ 
+-    def note(self, line: str, kind: str | None, parent_line: str | None) -> None:
+-        if kind is None:
+-            if line in self._lines:
+-                self._lines.move_to_end(line)
+-            return
+-        self._lines[line] = (kind, parent_line)
++    def note(self, line: str, scope: str, kind: str | None, parent: str | None) -> None:
++        known = self._lines.get(line)
++        if kind is None and known is not None:
++            kind, parent_digest = known[1], known[2]
++        else:
++            parent_digest = None if parent is None else scope_digest(parent)
++        self._lines[line] = (scope_digest(scope), kind or "unstated", parent_digest)
+         self._lines.move_to_end(line)
+         while len(self._lines) > MAX_LINES_KNOWN:
+             self._lines.popitem(last=False)
+ 
+-    def of(self, line: str) -> tuple[str, str | None]:
+-        return self._lines.get(line, ("unstated", None))
++    def of(self, line: str) -> tuple[str, str, str | None] | None:
++        """The line's kv_scope digest, kind and parent's digest; None for a line this process does not know."""
++        return self._lines.get(line)
+ 
+ 
+ LINE_KINDS = LineKinds()
+diff --git a/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py b/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
+--- a/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
++++ b/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
+@@ -177,18 +177,58 @@ def project(part: dict[str, Any], readings: dict[str, Any], version: int, server
+     if version >= 8:
+         for entry in doc["scopes"]["directory"].values():
+             entry["cpu_resumable_tokens"] = 0
+-    # Each listed line's kind and parent as its requests stated them (kept in this API process), and the counts by
+-    # kind from the listed entries.
++    name_lines(doc["scopes"])
++    return doc
++
++
++def _held_kv(entry: dict[str, Any]) -> int:
++    """The KV a line holds, for the election among one kv_scope's lines: what it can resume or has retained, on the
++    GPU or the CPU tier, or has computed."""
++    return max(int(entry.get(key) or 0) for key in ("gpu_resumable_tokens", "gpu_retained_tokens",
++                                                    "cpu_resumable_tokens", "cpu_retained_tokens", "computed_tokens"))
++
++
++def name_lines(scopes: dict[str, Any]) -> None:
++    """Name the engine's lines (each a SHA-256 of a cache_salt and a kv_scope) by their kv_scope's SHA-256, as a load
++    balancer looks a kv_scope up (ref D83.3, patch 75), with each line's kind and parent (the parent kv_scope's
++    SHA-256) as its requests stated them. Where several people's lines hold one kv_scope, the entry is the line that
++    holds the most KV (the most recently active of equals); the others, and lines this process no longer knows, are
++    counted in `unlisted`, and `directory_truncated` is then true. Lines stay in the engine's order (in flight first,
++    then by most recent activity)."""
+     from vllm.entrypoints.kv_scope import LINE_KINDS
+ 
+-    scopes = doc["scopes"]
+-    kinds = {kind: dict.fromkeys(("running", "waiting", "retained_gpu", "retained_cpu"), 0) for kind in scopes["kinds"]}
++    states = ("running", "waiting", "retained_gpu", "retained_cpu")
++    chosen: dict[str, tuple[str, dict[str, Any], str, str | None]] = {}
++    unlisted = scopes["unlisted"]
+     for line, entry in scopes["directory"].items():
+-        kind, parent = LINE_KINDS.of(line)
++        known = LINE_KINDS.of(line)
++        if known is None:
++            unlisted[entry["state"]] += 1
++            continue
++        digest, kind, parent = known
++        held = chosen.get(digest)
++        if held is not None:
++            loser = entry
++            if (_held_kv(entry), entry["activity_seq"]) > (_held_kv(held[1]), held[1]["activity_seq"]):
++                loser = held[1]
++                chosen[digest] = (line, entry, kind, parent)
++            unlisted[loser["state"]] += 1
++            continue
++        chosen[digest] = (line, entry, kind, parent)
++    kinds = {kind: dict.fromkeys(states, 0) for kind in scopes["kinds"]}
++    digest_of = {chosen_line: digest for digest, (chosen_line, _, _, _) in chosen.items()}
++    directory: dict[str, dict[str, Any]] = {}
++    for line in scopes["directory"]:
++        digest = digest_of.get(line)
++        if digest is None:
++            continue
++        _, entry, kind, parent = chosen[digest]
+         entry["kind"], entry["parent"] = kind, parent
+         kinds[kind][entry["state"]] += 1
++        directory[digest] = entry
++    scopes["directory"] = directory
+     scopes["kinds"] = kinds
+-    return doc
++    scopes["directory_truncated"] = sum(unlisted.values()) > 0
+ 
+ 
+ async def handle(request: Request) -> Response:
+diff --git a/vllm/v1/core/kv_scope_retention.py b/vllm/v1/core/kv_scope_retention.py
+--- a/vllm/v1/core/kv_scope_retention.py
++++ b/vllm/v1/core/kv_scope_retention.py
+@@ -48,6 +48,7 @@ tokens its blocks may not hold: none of its windows is published.
+ 
+ from __future__ import annotations
+ 
++import time
+ from collections import Counter, OrderedDict
+ from collections.abc import Iterable, Sequence
+ from functools import partial
+@@ -87,6 +88,9 @@ class ScopeRetention:
+             manager.on_blocks_released = partial(self._window_released, manager)
+         self.max_entries = ENTRIES_PER_BLOCK * self.block_pool.num_gpu_blocks
+         self.records: OrderedDict[str, list[Entry]] = OrderedDict()
++        # When each line with a record last finished a request (wall clock, as Request.arrival_time): the statistics'
++        # order of lines at rest.
++        self.finished_at: dict[str, float] = {}
+         self.entries = 0
+         # How many records or running requests hold a block: never demoted.
+         self.refs: Counter[tuple[int, BlockHashWithGroupId]] = Counter()
+@@ -129,6 +133,7 @@ class ScopeRetention:
+ 
+     def _drop(self, scope: str) -> list[Entry]:
+         record = self.records.pop(scope, [])
++        self.finished_at.pop(scope, None)
+         self.entries -= len(record)
+         for entry in record:
+             self._release(entry)
+@@ -302,6 +307,7 @@ class ScopeRetention:
+         for entry in added:
+             self._hold(entry)
+         self.records[scope] = record + added
++        self.finished_at[scope] = time.time()
+         self.entries += len(added)
+         while self.records and (self.entries > self.max_entries or len(self.records) > MAX_SCOPES):
+             oldest = next(iter(self.records))
+diff --git a/vllm/v1/core/sched/load_balancer_stats.py b/vllm/v1/core/sched/load_balancer_stats.py
+--- a/vllm/v1/core/sched/load_balancer_stats.py
++++ b/vllm/v1/core/sched/load_balancer_stats.py
+@@ -7,18 +7,22 @@ schema, patch 19 and after); the numbers are vLLM 0.34.0's own structures, count
+ 
+ - requests and tokens: the running list and the waiting queue, request by request (at most `max_num_seqs` running
+   and `max_num_queued_reqs` waiting: a bounded walk, not a scan of the cache);
+-- the GPU cache: every usable block of the pool in one of four states (in use, retained for a line of work, other
+-  cached, empty), the cached ones read from the pool's own index of hashed blocks;
++- the GPU cache: every usable block of the pool in one of four states (in use; retained, free and held by a line of
++  work's retained context; other cached, free and holding a hash; empty), read block by block from the pool;
+ - the geometry that turns a length into blocks, in the reader's own formula (`blocks_of`: one block per
+   `block_size_tokens` tokens for each full-attention group, at most `cap` for each sliding-window group), taken from
+   the KV cache groups the engine built: for Inkling-2-Mini the full-attention groups' 64-token blocks, and for each
+   sliding-window group (the 1,024-token attention windows and the 4-token conv states) the most blocks a line holds
+   once it is longer than its window;
+-- the lines of work: each in-flight request's line (its `session_id`, already the SHA-256 of its cache_salt and
+-  kv_scope: D19), never a caller's ID.
++- the lines of work: each in-flight request's line and each line whose finished context kv_scope retention holds
++  (patch 17), named by its `session_id`, already the SHA-256 of its cache_salt and kv_scope (D19), never a caller's
++  ID. The API process, which knows each line's kv_scope, names the lines in the published directory by the SHA-256
++  of the kv_scope alone, as EDK looks them up (``vllm/entrypoints/serve/instrumentator/load_balancer_stats.py``).
+ 
+-Retention of a finished line's blocks (the reference's patch 06) is not in this server yet: no block is "retained",
+-no line is "retained_gpu", and the counts say so rather than estimate.
++A line's retained context is what its record in ``ScopeRetention`` still holds: an entry counts while its block holds
++the hash it was retained under. Its tokens are the full-attention blocks' extent; what it resumes is the longest
++64-token-aligned prefix whose every full-attention block and, in every sliding-window group, the window ending there
++are still held: exactly what a next turn's lookup would hit.
+ """
+ 
+ from __future__ import annotations
+@@ -53,13 +57,21 @@ class Geometry:
+         full_sizes: set[int] = set()
+         self.full_groups = 0
+         windows: list[tuple[int, int]] = []
+-        for group, manager in zip(groups, managers):
++        # By KV cache group id: the full-attention groups' block sizes, and each sliding-window group's block size and
++        # the blocks a hit needs at its end (vLLM's own count, `_contiguous_blocks_for_hit`).
++        self.full_ids: dict[int, int] = {}
++        self.window_ids: dict[int, tuple[int, int]] = {}
++        for gid, (group, manager) in enumerate(zip(groups, managers)):
+             spec = group.kv_cache_spec
+             if isinstance(spec, SlidingWindowSpec):
+                 windows.append((int(spec.sliding_window), int(manager.block_size)))
++                need = manager._contiguous_blocks_for_hit(
++                    window_size=manager.sliding_window, block_size=manager.block_size, use_eagle=manager.use_eagle)
++                self.window_ids[gid] = (int(manager.block_size), int(need))
+             elif isinstance(spec, FullAttentionSpec):
+                 self.full_groups += 1
+                 full_sizes.add(int(manager.block_size))
++                self.full_ids[gid] = int(manager.block_size)
+             else:
+                 raise RuntimeError(f"a KV cache group the statistics cannot count: {type(spec).__name__}")
+         if len(full_sizes) != 1:
+@@ -68,6 +80,7 @@ class Geometry:
+         # A sliding-window group holds at most the blocks of its window, whatever the line's length: the window's
+         # tokens before the current one, and the current block (and one more where the window starts inside a block).
+         self.caps = [_cdiv(max(1, window - 1), size) + 2 for window, size in windows]
++        self.align = int(scheduler.kv_cache_manager.coordinator.single_type_managers[0].cache_hit_alignment_tokens)
+ 
+     def blocks_of(self, tokens: int) -> int:
+         if tokens <= 0:
+@@ -107,12 +120,14 @@ def build(scheduler: Scheduler) -> dict[str, Any]:
+     pool = scheduler.kv_cache_manager.block_pool
+     usable = max(0, int(pool.num_gpu_blocks) - 1)  # the null block is never handed out
+     free = int(pool.get_num_free_blocks())
+-    other_cached = sum(1 for block_id in pool.cached_block_hashes_by_block if pool.blocks[block_id].ref_cnt == 0)
++    held = _retained(scheduler, geometry)
++    cached_free = sum(1 for block in pool.blocks if block.ref_cnt == 0 and not block.is_null
++                      and block.block_hash is not None)
+     blocks = {
+         "in_use": max(0, usable - free),
+-        "retained": 0,
+-        "other_cached": other_cached,
+-        "empty": free - other_cached,
++        "retained": held["free_blocks"],
++        "other_cached": cached_free - held["free_blocks"],
++        "empty": free - cached_free,
+     }
+     if min(blocks.values()) < 0 or sum(blocks.values()) != usable:
+         raise RuntimeError(f"GPU block counts disagree: {blocks} of {usable}")
+@@ -161,7 +176,21 @@ def build(scheduler: Scheduler) -> dict[str, Any]:
+             entry["prefill_remaining_tokens"] += t["prefill_remaining"]
+             entry["max_tokens_remaining"] += t["max_tokens_remaining"]
+             entry["seq_tokens"] = max(entry["seq_tokens"], t["prompt"] + t["output"])
+-    order = sorted(lines, key=lambda k: lines[k]["arrival"], reverse=True)
++    # Lines at rest with a retained context on the GPU: after the lines in flight, by most recent finish.
++    for line, r in held["lines"].items():
++        entry = lines.get(line)
++        if entry is None:
++            entry = lines[line] = {"state": "retained_gpu", "arrival": r["finished"], "running_requests": 0,
++                                   "waiting_requests": 0, "prompt_tokens": 0, "output_tokens": 0,
++                                   "computed_tokens": 0, "prefill_remaining_tokens": 0,
++                                   "max_tokens_remaining": 0, "seq_tokens": r["tokens"]}
++        entry["retained"] = r
++    in_flight = sorted((k for k in lines if lines[k]["state"] != "retained_gpu"), key=lambda k: lines[k]["arrival"],
++                       reverse=True)
++    at_rest = sorted((k for k in lines if lines[k]["state"] == "retained_gpu"), key=lambda k: lines[k]["arrival"],
++                     reverse=True)
++    order = in_flight + at_rest
++    activity = {k: n + 1 for n, k in enumerate(sorted(lines, key=lambda k: lines[k]["arrival"]))}
+     counts = dict.fromkeys(STATES, 0)
+     unlisted = dict.fromkeys(STATES, 0)
+     kinds = {kind: dict.fromkeys(STATES, 0) for kind in KINDS}
+@@ -174,11 +203,12 @@ def build(scheduler: Scheduler) -> dict[str, Any]:
+             continue
+         kinds["unstated"][e["state"]] += 1
+         seq_tokens = e["seq_tokens"]
++        r = e.get("retained") or {}
+         directory[line if not line.startswith("request:") else _digest(line)] = {
+             "state": e["state"],
+             "kind": "unstated",
+             "parent": None,
+-            "activity_seq": len(order) - rank,
++            "activity_seq": activity[line],
+             "running_requests": e["running_requests"],
+             "waiting_requests": e["waiting_requests"],
+             "prompt_tokens": e["prompt_tokens"],
+@@ -186,8 +216,10 @@ def build(scheduler: Scheduler) -> dict[str, Any]:
+             "computed_tokens": e["computed_tokens"],
+             "prefill_remaining_tokens": e["prefill_remaining_tokens"],
+             "max_tokens_remaining": e["max_tokens_remaining"],
+-            "gpu_retained_blocks": 0, "gpu_unique_blocks": 0, "gpu_shared_blocks": 0,
+-            "gpu_retained_tokens": 0, "gpu_resumable_tokens": 0, "gpu_unique_tokens": 0, "gpu_shared_tokens": 0,
++            "gpu_retained_blocks": r.get("blocks", 0), "gpu_unique_blocks": r.get("unique_blocks", 0),
++            "gpu_shared_blocks": r.get("shared_blocks", 0), "gpu_retained_tokens": r.get("tokens", 0),
++            "gpu_resumable_tokens": r.get("resumable_tokens", 0), "gpu_unique_tokens": r.get("unique_tokens", 0),
++            "gpu_shared_tokens": r.get("shared_tokens", 0),
+             "cpu_retained_chunks": 0, "cpu_unique_chunks": 0, "cpu_shared_chunks": 0, "cpu_retained_tokens": 0,
+             "context_tokens_headroom_to_max_model_len": max(0, max_model_len - seq_tokens),
+             "additional_blocks_to_max_model_len": max(0, per_seq - geometry.blocks_of(seq_tokens)),
+@@ -252,13 +284,7 @@ def build(scheduler: Scheduler) -> dict[str, Any]:
+         },
+         "scopes": {
+             "counts": counts,
+-            "gpu": {
+-                "retained_scopes": 0, "retained_blocks": 0, "physical_retained_blocks": 0,
+-                "unique_retained_blocks": 0, "shared_retained_blocks": 0, "active_retained_blocks": 0,
+-                "free_retained_blocks": 0, "retained_tokens_total": 0, "physical_retained_tokens": 0,
+-                "unique_retained_tokens": 0, "shared_retained_tokens": 0, "min_scope_tokens": 0,
+-                "max_scope_tokens": 0, "avg_scope_tokens": 0.0, "demoted_blocks_total": 0,
+-            },
++            "gpu": held["summary"],
+             "cpu": None if not tier["enabled"] else {
+                 "retained_scopes": 0, "retained_chunks": 0, "physical_retained_chunks": 0,
+                 "unique_retained_chunks": 0, "shared_retained_chunks": 0, "retained_tokens_total": 0,
+@@ -282,6 +308,95 @@ def build(scheduler: Scheduler) -> dict[str, Any]:
+     }
+ 
+ 
++def _retained(scheduler: Scheduler, geometry: Geometry) -> dict[str, Any]:
++    """What kv_scope retention holds (patch 17): each line at rest's retained context, and the totals."""
++    retention = getattr(scheduler.kv_cache_manager, "retention", None)
++    lines: dict[str, dict[str, Any]] = {}
++    physical: dict[int, Any] = {}
++    full_physical: set[int] = set()
++    if retention is not None:
++        for line, record in retention.records.items():
++            if retention.active.get(line):
++                continue
++            present: dict[int, set[int]] = {}
++            blocks = unique = shared = 0
++            full_unique: set[int] = set()
++            full_shared: set[int] = set()
++            seen: set[int] = set()
++            for block, block_hash in record:
++                if block.block_hash != block_hash or block.block_id in seen:
++                    continue
++                seen.add(block.block_id)
++                gid = int.from_bytes(block_hash[-4:], "big")
++                size = geometry.full_ids.get(gid) or geometry.window_ids.get(gid, (0, 0))[0]
++                if not size or block.block_hash_num_tokens is None:
++                    continue
++                index = block.block_hash_num_tokens // size - 1
++                present.setdefault(gid, set()).add(index)
++                blocks += 1
++                one = retention.refs.get((block.block_id, block_hash), 0) <= 1
++                unique += one
++                shared += not one
++                physical[block.block_id] = block
++                if gid in geometry.full_ids:
++                    full_physical.add(block.block_id)
++                    (full_unique if one else full_shared).add(index)
++            if not blocks:
++                continue
++            tokens = min((max(present.get(gid, {-1})) + 1) * size for gid, size in geometry.full_ids.items())
++            lines[line] = {
++                "blocks": blocks, "unique_blocks": unique, "shared_blocks": shared, "tokens": max(0, tokens),
++                "resumable_tokens": _resumable(geometry, present), "finished": retention.finished_at.get(line, 0.0),
++                "unique_tokens": len(full_unique) * geometry.block_size,
++                "shared_tokens": len(full_shared) * geometry.block_size,
++            }
++    toks = [r["tokens"] for r in lines.values()]
++    free_blocks = sum(1 for b in physical.values() if b.ref_cnt == 0)
++    full_refs = [retention.refs.get((b.block_id, b.block_hash), 0) for i, b in physical.items() if i in full_physical] \
++        if retention is not None else []
++    return {
++        "lines": lines,
++        "free_blocks": free_blocks,
++        "summary": {
++            "retained_scopes": len(lines),
++            "retained_blocks": sum(r["blocks"] for r in lines.values()),
++            "physical_retained_blocks": len(physical),
++            "unique_retained_blocks": sum(1 for b in physical.values()
++                                          if retention.refs.get((b.block_id, b.block_hash), 0) <= 1),
++            "shared_retained_blocks": sum(1 for b in physical.values()
++                                          if retention.refs.get((b.block_id, b.block_hash), 0) > 1),
++            "active_retained_blocks": len(physical) - free_blocks,
++            "free_retained_blocks": free_blocks,
++            "retained_tokens_total": sum(toks),
++            "physical_retained_tokens": len(full_physical) * geometry.block_size,
++            "unique_retained_tokens": sum(1 for n in full_refs if n <= 1) * geometry.block_size,
++            "shared_retained_tokens": sum(1 for n in full_refs if n > 1) * geometry.block_size,
++            "min_scope_tokens": min(toks, default=0),
++            "max_scope_tokens": max(toks, default=0),
++            "avg_scope_tokens": float(sum(toks) / len(toks)) if toks else 0.0,
++            "demoted_blocks_total": int(retention.demoted) if retention is not None else 0,
++        },
++    }
++
++
++def _resumable(geometry: Geometry, present: dict[int, set[int]]) -> int:
++    """The longest aligned prefix a next turn resumes from: every full-attention block before it, and in every
++    sliding-window group the window ending there (as ``find_longest_cache_hit`` asks of each group)."""
++    end = None
++    for gid, size in geometry.full_ids.items():
++        have, n = present.get(gid, set()), 0
++        while n in have:
++            n += 1
++        end = n * size if end is None else min(end, n * size)
++    end = (end or 0) // geometry.align * geometry.align
++    while end > 0:
++        if all(all(i in present.get(gid, ()) for i in range(max(0, end // size - need), end // size))
++               for gid, (size, need) in geometry.window_ids.items()):
++            return end
++        end -= geometry.align
++    return 0
++
++
+ def _tier(scheduler: Scheduler) -> dict[str, Any]:
+     """The CPU tier as vLLM's native offloading manager holds it (D21). A chunk is one KV group's block: 64 tokens
+     of the full-attention group or of a 1,024-token window's, 16 tokens of a conv state's. `capacity_tokens` is the

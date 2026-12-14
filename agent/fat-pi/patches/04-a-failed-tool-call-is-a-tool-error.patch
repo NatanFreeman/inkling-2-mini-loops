@@ -1,0 +1,16 @@
+diff -ru a/node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js b/node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js
+--- a/node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js	2026-11-29 09:59:13.855711363 +0200
++++ b/node_modules/@earendil-works/pi-ai/dist/api/openai-completions.js	2026-11-29 09:59:13.872078496 +0200
+@@ -963,7 +963,11 @@
+                 // Some providers require the 'name' field in tool results
+                 const toolResultMsg = {
+                     role: "tool",
+-                    content: sanitizeSurrogates(toolResultText),
++                    // Inkling: a failed call is answered in a tool_error part, as Thinking Machines' format marks
++                    // it (its Anthropic reader makes is_error a ToolError); Chat Completions has no other place for it.
++                    content: toolMsg.isError
++                        ? [{ type: "tool_error", text: sanitizeSurrogates(toolResultText) }]
++                        : sanitizeSurrogates(toolResultText),
+                     tool_call_id: toolMsg.toolCallId,
+                 };
+                 if (compat.requiresToolResultName && toolMsg.toolName) {

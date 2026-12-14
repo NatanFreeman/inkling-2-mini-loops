@@ -1,0 +1,241 @@
+diff --git a/vllm/entrypoints/cli/inkling_serve.py b/vllm/entrypoints/cli/inkling_serve.py
+--- a/vllm/entrypoints/cli/inkling_serve.py
++++ b/vllm/entrypoints/cli/inkling_serve.py
+@@ -16,12 +16,16 @@ Standard library only: the self-check reads PLANS from this file.
+ 
+ from __future__ import annotations
+ 
++import hashlib
+ import ipaddress
+ import json
+ import os
++import re
+ import ssl
++import stat
+ import subprocess
+ import sys
++from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import dataclass
+ 
+ MARKER = "/opt/inkling/serves/inkling-2-mini"
+@@ -296,6 +300,103 @@ def args_for(plan: Plan, port: str, host: str, cert: str, key: str) -> list[str]
+     return args
+ 
+ 
++# The manifest of the model's files, which the image's recipe copies from serve/model/ (D1): the SHA-256 of each file, as
++# `sha256sum` writes them. Every start of this process holds the files at MODEL to it (check_model_files): what the host
++# checked before it started the container (`./inkling verify`) is no part of it, since Docker starts the container again
++# after a reboot or a crash with no host command first, and a file of a mounted folder may have changed since (D43).
++MANIFEST = "/opt/inkling/model/MODEL.sha256"
++HASH_THREADS = 4
++HASH_BLOCK = 8 << 20
++
++
++def read_manifest(path: str) -> "dict[str, str]":
++    """A manifest's files with their SHA-256, as `sha256sum` writes a line (64 lowercase hex digits, two spaces, the
++    name, at most one folder deep), or a stop: a manifest that cannot be read or is not one is a damaged image."""
++    try:
++        with open(path, encoding="utf-8") as file:
++            lines = file.read().splitlines()
++    except (OSError, ValueError) as error:
++        stop(f"the manifest {path} of the model's files cannot be read ({type(error).__name__}): it is part of this "
++             "image, which is damaged. Build it again")
++    files: dict[str, str] = {}
++    for line in lines:
++        match = re.fullmatch(r"([0-9a-f]{64})  ((?:[^/\s]+/)?[^/\s]+)", line)
++        if match is None or match[2] in files or ".." in match[2].split("/"):
++            stop(f"the manifest {path} holds a line that is no SHA-256 and a name, or a name twice: it is part of this "
++                 "image, which is damaged. Build it again")
++        files[match[2]] = match[1]
++    if not files:
++        stop(f"the manifest {path} is empty: it is part of this image, which is damaged. Build it again")
++    return files
++
++
++def file_digest(name: str, identity_of) -> "tuple[str, tuple, bool]":
++    """A file of the model: its SHA-256, read once in blocks from the descriptor it was opened by (never through a
++    link), what the file was as that descriptor shows it, and whether it stayed so while it was read."""
++    folder, _, base = name.rpartition("/")
++    if folder:
++        parent = os.open(os.path.join(MODEL, folder), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
++        try:
++            descriptor = os.open(base, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
++        finally:
++            os.close(parent)
++    else:
++        descriptor = os.open(os.path.join(MODEL, name), os.O_RDONLY | os.O_NOFOLLOW)
++    digest = hashlib.sha256()
++    with os.fdopen(descriptor, "rb", buffering=0) as file:
++        before = os.fstat(descriptor)
++        if not stat.S_ISREG(before.st_mode):
++            raise OSError(0, "not a regular file", name)
++        while block := file.read(HASH_BLOCK):
++            digest.update(block)
++        after = os.fstat(descriptor)
++    return digest.hexdigest(), identity_of(after), identity_of(before) == identity_of(after)
++
++
++def check_model_files() -> str:
++    """Every file of the model at MODEL is the pinned one: the directory holds the manifest's files as regular files
++    (and nothing else a loader may read), each file's SHA-256 is the manifest's, or the server stops before it loads
++    anything (D43; the reference's patch 66). What it read is handed to vllm.entrypoints.model_files, which holds the
++    directory to it once the model is loaded. A name that is no pinned file's is never printed."""
++    from vllm.entrypoints.model_files import file_identity, hold, unpinned_entries
++
++    manifest = read_manifest(MANIFEST)
++    present = []
++    for name in manifest:
++        try:
++            info = os.lstat(os.path.join(MODEL, name))
++        except OSError:
++            continue
++        if stat.S_ISREG(info.st_mode):
++            present.append(name)
++    missing = sorted(set(manifest) - set(present))
++    others = unpinned_entries(MODEL, manifest)
++    if missing or others:
++        stop(f"{MODEL} does not hold exactly the pinned files of Inkling-2-Mini (model/MODEL.sha256): missing, or no "
++             f"regular file: {', '.join(missing) or 'none'}; other entries (any file, link or folder that is no pinned "
++             f"file; their names are not printed): {others}. The loader may read any of them. Mount the folder that holds "
++             "those files and nothing else (./inkling verify says whether it does)")
++    names = sorted(present)
++    total = sum(os.stat(os.path.join(MODEL, name)).st_size for name in names)
++    try:
++        with ThreadPoolExecutor(HASH_THREADS) as pool:
++            read = list(pool.map(lambda name: file_digest(name, file_identity), names))
++    except OSError as error:
++        stop(f"{os.path.basename(str(error.filename))} of {MODEL} cannot be read ({error.strerror}): the model must be "
++             "readable by this server")
++    wrong = [name for name, (digest, _, _) in zip(names, read) if digest != manifest[name]]
++    if wrong:
++        stop(f"{', '.join(wrong)} of {MODEL} differ{'s' if len(wrong) == 1 else ''} from the pinned files "
++             "(model/MODEL.sha256): the model is not the one this server serves. ./inkling verify on the host names "
++             "what changed")
++    moved = [name for name, (_, _, steady) in zip(names, read) if not steady]
++    if moved:
++        stop(f"{', '.join(moved)} of {MODEL} changed while the server read {'it' if len(moved) == 1 else 'them'}: the "
++             "model is being written. Start it again once nothing writes it")
++    hold(MODEL, {name: identity for name, (_, identity, _) in zip(names, read)})
++    return f"model: all {len(names)} files of {MODEL} ({total / 2**30:.1f} GiB) match the pinned files"
++
++
+ def settle(argv: list[str]) -> list[str]:
+     """`vllm serve` alone in the Inkling image -> the plan's command line; any other command line unchanged."""
+     if not os.path.exists(MARKER) or argv[1:2] != ["serve"]:
+@@ -306,6 +407,8 @@ def settle(argv: list[str]) -> list[str]:
+     check_switches()
+     port, host = the_port(), the_host()
+     cert, key = the_tls()
++    # Hashed first: config.json is read only once it is known to be the pinned file (D43).
++    model_said = check_model_files()
+     check_model()
+     gpu = the_gpu()
+     plan = plan_for(gpu)
+@@ -317,4 +420,5 @@ def settle(argv: list[str]) -> list[str]:
+     say(f"plan {plan.name} on {gpu['name']} (driver {gpu['driver']}): {CONTEXT} tokens, {plan.max_num_seqs} "
+         f"sequences, {plan.max_num_batched_tokens}-token steps, {plan.gpu_memory_utilization:.0%} of the GPU, "
+         f"CPU tier {tier} GiB; listening on {host}:{port} over TLS")
++    say(model_said)
+     return [argv[0], "serve", *args_for(plan, port, host, cert, key)]
+diff --git a/vllm/entrypoints/launchers/launcher.py b/vllm/entrypoints/launchers/launcher.py
+--- a/vllm/entrypoints/launchers/launcher.py
++++ b/vllm/entrypoints/launchers/launcher.py
+@@ -186,6 +186,11 @@ async def serve_http(
+     options.  Supports http header limits via h11_max_incomplete_event_size and
+     h11_max_header_count.
+     """
++    # The model is loaded: the files the loader opened are the files that were hashed
++    # before it (vllm/entrypoints/model_files.py, D43).
++    from vllm.entrypoints.model_files import model_files_unchanged
++
++    model_files_unchanged()
+     logger.info("Available routes are:")
+     # post endpoints
+     for route in app.routes:
+diff --git a/vllm/entrypoints/model_files.py b/vllm/entrypoints/model_files.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/entrypoints/model_files.py
+@@ -0,0 +1,82 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The model's files as they were hashed, held until the model is loaded (D43; the reference's patch 66).
++
++``vllm serve`` in the Inkling image hashes every file of the model against the manifest the image carries before it
++loads anything (``inkling_serve.check_model_files``), and hands what it read here: each pinned file's identity as the
++descriptor it was hashed from showed it. The loader opens each file again by its path later, so a file a host replaced
++or wrote between the hash and that open would be served unchecked; ``model_files_unchanged``, which the API server asks
++once the model is loaded and before it takes a request, holds the directory to what was hashed, or stops the server.
++
++Standard library only.
++"""
++
++from __future__ import annotations
++
++import os
++import stat
++import sys
++
++# Entries of a model directory that are no part of the model and that no loader reads: a download's own records, and
++# the maker's .eval_results folder (published beside the files in its repository).
++UNLISTED_ENTRIES = frozenset(
++    {".cache", ".eval_results", ".gitattributes", "README.md", ".jfrog_huggingface_model_info.json"}
++)
++
++# The directory and each pinned file's identity as it was hashed; None until check_model_files handed them over.
++_held: "tuple[str, dict[str, tuple]] | None" = None
++
++
++def file_identity(info: os.stat_result) -> tuple:
++    """What a file is, as the filesystem says it: its device and inode, its size, its modification time and its
++    status-change time. A write changes the second and the third time, a rename or a replacement the inode or the
++    status-change time, and nothing a person runs sets a status-change time back."""
++    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
++
++
++def unpinned_entries(model: str, pinned: "set[str] | dict[str, object]") -> int:
++    """How many entries of the model directory, and of the folders the pinned files are in, are none of the pinned
++    files or their folders and not what UNLISTED_ENTRIES names: the loader may read any of them. Counted, never named."""
++    pinned = set(pinned)
++    folders = {name.split("/", 1)[0] for name in pinned if "/" in name}
++    count = 0
++    for entry in os.scandir(model):
++        if entry.name in UNLISTED_ENTRIES or entry.name in pinned:
++            continue
++        if entry.name in folders and entry.is_dir(follow_symlinks=False):
++            for inner in os.scandir(entry.path):
++                if f"{entry.name}/{inner.name}" not in pinned:
++                    count += 1
++            continue
++        count += 1
++    return count
++
++
++def hold(model: str, identities: "dict[str, tuple]") -> None:
++    """The files of ``model`` as they were hashed: what model_files_unchanged holds the directory to."""
++    global _held
++    _held = (model, dict(identities))
++
++
++def model_files_unchanged() -> None:
++    """The files the loader read are the files that were hashed: every pinned file has the identity it had when it was
++    hashed and the directory no other entries, or the server stops, with the one line a refusal of the server's own
++    is. Nothing is asked of a process that hashed nothing."""
++    if _held is None:
++        return
++    model, identities = _held
++    changed = []
++    for name, identity in identities.items():
++        try:
++            now = os.lstat(os.path.join(model, name))
++        except OSError:
++            changed.append(name)
++            continue
++        if not stat.S_ISREG(now.st_mode) or file_identity(now) != identity:
++            changed.append(name)
++    others = unpinned_entries(model, identities)
++    if changed or others:
++        print(f"inkling-2-mini: STOPPED: between the check of the model's files and the end of loading them, files of "
++              f"{model} changed: {', '.join(changed) or 'none of the pinned files'}; other entries (their names are not "
++              f"printed) that appeared: {others}. What was loaded is not what was checked, so the server stops. Start it "
++              "again once nothing writes the model's directory", file=sys.stderr, flush=True)
++        sys.exit(2)

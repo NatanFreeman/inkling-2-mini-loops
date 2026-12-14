@@ -1,0 +1,543 @@
+diff --git a/vllm/entrypoints/kv_scope.py b/vllm/entrypoints/kv_scope.py
+--- a/vllm/entrypoints/kv_scope.py
++++ b/vllm/entrypoints/kv_scope.py
+@@ -6,7 +6,10 @@ a retry or redraw of a turn), and a new ID, never used before, for each subagent
+ 
+ A line of work is the request's ``cache_salt`` and its ``kv_scope``: the same ID under another salt is another
+ person's line. It never changes what a request matches in the prefix cache: reuse depends on tokens and
+-``cache_salt`` alone.
++``cache_salt`` alone. It decides the order in which the GPU cache gives up what it holds, and reserves nothing: a
++line's newest finished turn stays together as one unit, resumable up to its last aligned position (its output
++included), the context its next request supersedes is reused first, and under pressure whole least-recently-active
++lines of work go before anything else (``vllm/v1/core/kv_scope_retention.py``).
+ 
+ A line of work has at most one request in flight. A second request on a line whose earlier request has not produced
+ its last output is refused with HTTP 409; the line is free again as soon as that last output is produced.
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -14,6 +14,7 @@ from vllm.v1.core.kv_cache_coordinator import (
+     get_kv_cache_coordinator,
+ )
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
++from vllm.v1.core.kv_scope_retention import ScopeRetention
+ from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+ from vllm.v1.core.single_type_kv_cache_manager import (
+     CrossAttentionManager,
+@@ -212,6 +213,8 @@ class KVCacheManager:
+             ),
+             None,
+         )
++        # What the prefix cache keeps, by line of work (kv_scope).
++        self.retention = ScopeRetention(self.coordinator) if enable_caching else None
+ 
+         # Watermark: minimum number of KV cache blocks to keep free when
+         # admitting waiting/preempted requests, to avoid frequent preemptions.
+@@ -613,10 +616,11 @@ class KVCacheManager:
+         # Free on the processed-token basis: in-flight steps' attention windows
+         # still read blocks below the optimistic boundary, and rejected spec
+         # tokens can roll it back.
+-        self.coordinator.remove_skipped_blocks(
++        self.remove_skipped_blocks(
+             request.request_id,
+             max(0, total_computed_tokens - request.num_in_flight_tokens),
+             num_prompt_tokens=request.num_prompt_tokens,
++            request=request,
+         )
+ 
+         num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+@@ -665,6 +669,11 @@ class KVCacheManager:
+                 skip_zeroing_group_ids=skip_zeroing_group_ids,
+             )
+ 
++        if self.retention is not None:
++            # Hits are held now and nothing new is allocated yet: the context
++            # this request supersedes can go to the front and be reused first.
++            self.retention.on_admitted(request, num_local_computed_tokens)
++
+         new_blocks = self.coordinator.allocate_new_blocks(
+             request.request_id,
+             num_tokens_need_slot,
+@@ -699,13 +708,18 @@ class KVCacheManager:
+             request: The request to free the blocks.
+ 
+         """
++        if self.retention is not None:
++            self.retention.before_free(request)
+         self.coordinator.free(request)
++        if self.retention is not None:
++            self.retention.after_free(request)
+ 
+     def remove_skipped_blocks(
+         self,
+         request_id: str,
+         processed_computed_tokens: int,
+         num_prompt_tokens: int | None = None,
++        request: Request | None = None,
+     ) -> None:
+         """Remove the blocks that are no longer needed from `blocks` and replace
+         the removed blocks with null_block.
+@@ -715,11 +729,18 @@ class KVCacheManager:
+             processed_computed_tokens: Computed-token prefix length covering
+                 fully processed and committed tokens only (safe to free).
+             num_prompt_tokens: Optional prompt length for R-SWA gap eviction.
++            request: The request, for kv_scope retention (its windows).
+ 
+         """
+-        self.coordinator.remove_skipped_blocks(
+-            request_id, processed_computed_tokens, num_prompt_tokens
+-        )
++        if self.retention is not None and request is not None:
++            self.retention.releasing = (request, processed_computed_tokens)
++        try:
++            self.coordinator.remove_skipped_blocks(
++                request_id, processed_computed_tokens, num_prompt_tokens
++            )
++        finally:
++            if self.retention is not None:
++                self.retention.releasing = None
+ 
+     def pop_blocks_for_free(self, request: Request) -> list[KVCacheBlock]:
+         """Pop the request's bookkeeping and return its blocks without
+@@ -733,7 +754,12 @@ class KVCacheManager:
+             The request's blocks in allocation order.
+ 
+         """
+-        return self.coordinator.pop_blocks_for_free(request)
++        if self.retention is not None:
++            self.retention.before_free(request)
++        blocks = self.coordinator.pop_blocks_for_free(request)
++        if self.retention is not None:
++            self.retention.after_free(request)
++        return blocks
+ 
+     def evict_blocks(self, block_ids: set[int]) -> None:
+         """Evict blocks from the prefix cache by their block IDs.
+diff --git a/vllm/v1/core/kv_scope_retention.py b/vllm/v1/core/kv_scope_retention.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/v1/core/kv_scope_retention.py
+@@ -0,0 +1,340 @@
++# SPDX-License-Identifier: Apache-2.0
++"""What the GPU prefix cache keeps, by line of work (``kv_scope``; D31, the reference's patch 06).
++
++Every generation request carries a ``kv_scope`` (``vllm/entrypoints/kv_scope.py``); its line of work (the scope
++under its ``cache_salt``) reaches the engine as ``Request.session_id``, a SHA-256. This module never changes what a
++lookup can match beyond making a finished turn's last position matchable: block hashes are the ones vLLM computes
++from the tokens, and a block is hashed only for the tokens its request computed into it. Otherwise it only moves
++free cached blocks within the free queue, whose front is reused first. It reserves nothing: a free cached block,
++wherever it sits, goes to the first allocation that reaches it.
++
++Inkling 2 Mini is a hybrid of 12 KV groups in vLLM's terms: one full-attention group (the 4 global layers' caches,
++their loop passes' included) whose hits need every block before the hit, and eleven sliding-window groups (five of
++the local layers' 1,024-token windows, six of the short convolutions' 3-token states, both declared
++``SlidingWindowSpec``, the loop passes' caches among them) whose hits need the window that ends where the hit ends. A hit ends on the hybrid's alignment (64 tokens, the
++full-attention block), and is the shortest over all groups: one missing window block of one group voids a whole
++cached context. vLLM 0.34.0 keeps sliding-window blocks only at a request's prompt end and shared-prefix junctions
++(``prefix_cache_retention_interval`` 0). So a finished turn's output, and the last block of a block-aligned prompt,
++were never resumable: an agent's next turn computed them again (measured: ``tests/parity/debug_decode_reuse.py``).
++Here:
++
++1. A finished request also keeps the windows that end at its last aligned computed position, in every
++   sliding-window group. An agent's next turn repeats the previous turn's output in its prompt (token for token:
++   ``tests/parity/debug_turn_tokens.py``); with those windows kept it reuses all it repeats. A window still in the
++   request's table at its end is hashed there. A window whose blocks the request released while running (a
++   short-convolution state is 3 tokens in a 16-token block, so its block leaves the table within 3 tokens of the
++   boundary; a 1,024-token window's first block can leave one token before the next boundary) is hashed as it is
++   released, as the window of the latest aligned boundary the request has passed (a block of the final window is
++   only ever released once its request has passed that window's end, so this catches every one of them), held
++   while it may still be the final one, and demoted once the request passes the next boundary.
++
++2. A scope's finished requests make up its retained context, one unit at the tail of the queue (vLLM frees a
++   request's blocks together, so the queue orders units by last activity: whole least-recently-active lines of
++   work go first). When a request is admitted to a scope with none in flight, the line of work has moved on: every
++   block of the previous context the new request does not reuse, and that no other context holds, goes to the
++   front, to be reused first -- by that request itself, which allocates right after.
++
++3. A sliding-window block a running request releases (its window slid past it) that holds a hash goes to the front,
++   unless it is one of the request's own windows (its prompt's end, a shared-prefix junction, the end of its prefix
++   hit, its latest aligned boundary, a checkpoint vLLM's ``prefix_cache_retention_interval`` keeps) or some context
++   holds it.
++
++A fork or a subagent has its own scope: it reuses whatever identical prefix is resident, and its parent's context
++stays the parent's until the parent's own next request supersedes it.
++
++A request finished while its KV was still being loaded from the CPU tier (``remote_load_unconfirmed``) counts
++tokens its blocks may not hold: none of its windows is published.
++"""
++
++from __future__ import annotations
++
++from collections import Counter, OrderedDict
++from collections.abc import Iterable, Sequence
++from functools import partial
++from typing import TYPE_CHECKING
++
++from vllm.utils.math_utils import cdiv
++from vllm.v1.core.kv_cache_utils import (
++    BlockHashWithGroupId,
++    KVCacheBlock,
++    make_block_hash_with_group_id,
++    resolve_block_hashes,
++)
++from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
++
++if TYPE_CHECKING:
++    from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
++    from vllm.v1.request import Request
++
++# Bookkeeping bound: records hold at most this many entries per GPU block in all (a block is in a few contexts at
++# most); past it, and past MAX_SCOPES, the least recently active scope's record is dropped (its blocks stay put).
++ENTRIES_PER_BLOCK = 4
++MAX_SCOPES = 4096
++
++Entry = tuple[KVCacheBlock, BlockHashWithGroupId]
++
++
++class ScopeRetention:
++    def __init__(self, coordinator: KVCacheCoordinator) -> None:
++        self.block_pool = coordinator.block_pool
++        self.managers = coordinator.single_type_managers
++        # vLLM's own sliding-window checkpoints (``prefix_cache_retention_interval``): None keeps every window, a
++        # positive interval one per interval, 0 (the server's) none beyond replay boundaries and junctions.
++        self.retention_interval = coordinator.retention_interval
++        self.windows = [m for m in self.managers if isinstance(m, SlidingWindowManager)]
++        for manager in self.windows:
++            manager.on_blocks_releasing = partial(self._window_releasing, manager)
++            manager.on_blocks_released = partial(self._window_released, manager)
++        self.max_entries = ENTRIES_PER_BLOCK * self.block_pool.num_gpu_blocks
++        self.records: OrderedDict[str, list[Entry]] = OrderedDict()
++        self.entries = 0
++        # How many records or running requests hold a block: never demoted.
++        self.refs: Counter[tuple[int, BlockHashWithGroupId]] = Counter()
++        self.active: dict[str, set[str]] = {}
++        self.admitted: set[str] = set()
++        self.resumed: dict[str, int] = {}
++        # A running request's own windows released so far (held in refs).
++        self.kept: dict[str, list[Entry]] = {}
++        # A running request's window at its latest aligned boundary, per group, as far as it has released it:
++        # (boundary, entries), held in refs until the request passes the next boundary or finishes.
++        self.tails: dict[tuple[str, int], tuple[int, list[Entry]]] = {}
++        # The request whose out-of-window blocks are being released and the processed-token count they are released
++        # for (set by KVCacheManager around remove_skipped_blocks).
++        self.releasing: tuple[Request, int] | None = None
++        self.demoted = 0
++        self.final_windows = 0
++
++    # -- the queue ------------------------------------------------------------------------------------------------
++    def _demote(self, blocks: Iterable[KVCacheBlock]) -> None:
++        """Move free cached blocks to the front of the free queue."""
++        queue = self.block_pool.free_block_queue
++        moved = []
++        for block in blocks:
++            if block.ref_cnt == 0 and not block.is_null and block.prev_free_block is not None:
++                queue.remove(block)
++                moved.append(block)
++        if moved:
++            queue.prepend_n(moved)
++            self.demoted += len(moved)
++
++    # -- holding --------------------------------------------------------------------------------------------------
++    def _hold(self, entry: Entry) -> None:
++        self.refs[(entry[0].block_id, entry[1])] += 1
++
++    def _release(self, entry: Entry) -> None:
++        key = (entry[0].block_id, entry[1])
++        self.refs[key] -= 1
++        if self.refs[key] <= 0:
++            del self.refs[key]
++
++    def _drop(self, scope: str) -> list[Entry]:
++        record = self.records.pop(scope, [])
++        self.entries -= len(record)
++        for entry in record:
++            self._release(entry)
++        return record
++
++    def _unheld(self, entries: Iterable[Entry]) -> list[KVCacheBlock]:
++        return [
++            block
++            for block, block_hash in entries
++            if block.block_hash == block_hash and (block.block_id, block_hash) not in self.refs
++        ]
++
++    # -- geometry -------------------------------------------------------------------------------------------------
++    @staticmethod
++    def _need(manager: SlidingWindowManager) -> int:
++        # As SlidingWindowManager.find_longest_cache_hit counts a hit's window on vLLM main.
++        return cdiv(manager.manager_config.params.sliding_window - 1, manager.block_size)
++
++    @classmethod
++    def _window(cls, manager: SlidingWindowManager, boundary: int) -> range:
++        """Block indices of the window a hit ending at ``boundary`` (aligned down) needs in this group."""
++        align = manager.cache_hit_alignment_tokens
++        end = boundary // align * align // manager.block_size
++        return range(max(0, end - cls._need(manager)), end)
++
++    def _own_windows(self, manager: SlidingWindowManager, request: Request) -> set[int]:
++        """Block indices of the windows this request can be resumed at (its prompt's end, a shared-prefix junction,
++        the end of its prefix hit)."""
++        own: set[int] = set()
++        for boundary in (
++            request.num_prompt_tokens - 1,
++            request.shared_prefix_boundary,
++            self.resumed.get(request.request_id, 0),
++        ):
++            if boundary > 0:
++                own.update(self._window(manager, boundary))
++        return own
++
++    def _checkpoint(self, manager: SlidingWindowManager, index: int) -> bool:
++        """Whether block ``index`` is in a window vLLM itself retains (``prefix_cache_retention_interval``)."""
++        interval = self.retention_interval
++        if interval is None:
++            return True
++        if interval == 0:
++            return False
++        end = (index + 1) * manager.block_size
++        return index in self._window(manager, -(-end // interval) * interval)
++
++    def _hashes(self, manager: SlidingWindowManager, request: Request):
++        return resolve_block_hashes(request.block_hashes, self.block_pool.hash_block_size, manager.block_size)
++
++    def _hash_block(self, manager: SlidingWindowManager, hashes, index: int, block: KVCacheBlock) -> bool:
++        """Give ``block``, which holds this group's KV of block ``index`` of a request, that block's hash."""
++        if block.is_null or block.block_hash is not None or index >= len(hashes):
++            return False
++        self.block_pool._insert_block_hash(
++            make_block_hash_with_group_id(hashes[index], manager.kv_cache_group_id),
++            block,
++            num_tokens=(index + 1) * manager.block_size,
++        )
++        return True
++
++    # -- events ---------------------------------------------------------------------------------------------------
++    def on_admitted(self, request: Request, num_hit_tokens: int) -> None:
++        """The request's first allocation: its hits are held, nothing new yet."""
++        if request.request_id in self.admitted:
++            return
++        self.admitted.add(request.request_id)
++        self.resumed[request.request_id] = num_hit_tokens
++        scope = request.session_id
++        if scope is None:
++            return
++        running = self.active.setdefault(scope, set())
++        if not running:
++            # The scope's previous line of work is over: what this request does not reuse of it is dead.
++            self._demote(self._unheld(self._drop(scope)))
++        running.add(request.request_id)
++
++    def _window_releasing(
++        self, manager: SlidingWindowManager, released: Sequence[tuple[int, KVCacheBlock]]
++    ) -> None:
++        """Before vLLM frees ``released`` (index, block) of a running request: hash the blocks of the window at the
++        request's latest aligned boundary, so that they are freed as cached blocks (to the queue's tail)."""
++        if self.releasing is None:
++            return
++        request, processed = self.releasing
++        if request.request_id not in self.admitted or getattr(request, "remote_load_unconfirmed", False):
++            return
++        align = manager.cache_hit_alignment_tokens
++        boundary = processed // align * align
++        if boundary <= 0:
++            return
++        window = self._window(manager, boundary)
++        own = self._own_windows(manager, request)
++        key = (request.request_id, manager.kv_cache_group_id)
++        held_boundary, held = self.tails.get(key, (0, []))
++        if held_boundary != boundary:
++            # The request passed another boundary: the window it held for the earlier one is not its final one.
++            for entry in held:
++                self._release(entry)
++            self._demote(self._unheld(held))
++            held = []
++        hashes = self._hashes(manager, request)
++        for index, block in released:
++            if index in window and index not in own:
++                self._hash_block(manager, hashes, index, block)
++                if block.block_hash is not None:
++                    entry = (block, block.block_hash)
++                    self._hold(entry)
++                    held.append(entry)
++        self.tails[key] = (boundary, held)
++
++    def _window_released(
++        self, manager: SlidingWindowManager, released: Sequence[tuple[int, KVCacheBlock]]
++    ) -> None:
++        """After vLLM freed ``released``: keep own windows in place, demote any other hashed block nobody holds."""
++        if self.releasing is None:
++            return
++        request, _ = self.releasing
++        own = self._own_windows(manager, request)
++        dead = []
++        for index, block in released:
++            if block.block_hash is None:
++                continue
++            entry = (block, block.block_hash)
++            if index in own or self._checkpoint(manager, index):
++                self.kept.setdefault(request.request_id, []).append(entry)
++                self._hold(entry)
++            elif (block.block_id, block.block_hash) not in self.refs:
++                dead.append(block)
++        self._demote(dead)
++
++    def before_free(self, request: Request) -> None:
++        """A finished request: keep its final windows, add them to its scope's context."""
++        if not request.is_finished() or request.request_id not in self.admitted:
++            return
++        num_tokens = min(request.num_computed_tokens, request.num_tokens)
++        unconfirmed = getattr(request, "remote_load_unconfirmed", False)
++        tails: list[Entry] = []
++        for manager in self.windows:
++            boundary, held = self.tails.pop((request.request_id, manager.kv_cache_group_id), (0, []))
++            align = manager.cache_hit_alignment_tokens
++            final = not unconfirmed and boundary == num_tokens // align * align
++            for entry in held:
++                self._release(entry)
++                if final:
++                    tails.append(entry)
++            if not final:
++                self._demote(self._unheld(held))
++            if not unconfirmed:
++                self._hash_final_window(manager, request, num_tokens)
++        kept = self.kept.pop(request.request_id, [])
++        for entry in kept:
++            self._release(entry)
++        scope = request.session_id
++        if scope is None:
++            return
++        self.active.get(scope, set()).discard(request.request_id)
++        record = self.records.pop(scope, [])
++        seen = {block.block_id for block, _ in record}
++        added: list[Entry] = []
++        for manager in self.managers:
++            for block in manager.req_to_blocks.get(request.request_id, ()):
++                if not block.is_null and block.block_hash is not None and block.block_id not in seen:
++                    seen.add(block.block_id)
++                    added.append((block, block.block_hash))
++        for entry in (*kept, *tails):
++            if entry[0].block_hash == entry[1] and entry[0].block_id not in seen:
++                seen.add(entry[0].block_id)
++                added.append(entry)
++        for entry in added:
++            self._hold(entry)
++        self.records[scope] = record + added
++        self.entries += len(added)
++        while self.records and (self.entries > self.max_entries or len(self.records) > MAX_SCOPES):
++            oldest = next(iter(self.records))
++            if oldest == scope:
++                break
++            self._drop(oldest)
++
++    def after_free(self, request: Request) -> None:
++        if not request.is_finished():
++            return
++        self.admitted.discard(request.request_id)
++        self.resumed.pop(request.request_id, None)
++        for entry in self.kept.pop(request.request_id, []):
++            self._release(entry)
++        for manager in self.windows:
++            for entry in self.tails.pop((request.request_id, manager.kv_cache_group_id), (0, []))[1]:
++                self._release(entry)
++        scope = request.session_id
++        if scope is not None and not self.active.get(scope, True):
++            del self.active[scope]
++
++    def _hash_final_window(self, manager: SlidingWindowManager, request: Request, num_tokens: int) -> None:
++        """Hash the blocks of the window ending at the request's last aligned computed position that are still in
++        its table (those it released while running were hashed then)."""
++        blocks = manager.req_to_blocks.get(request.request_id)
++        if not blocks:
++            return
++        hashes = self._hashes(manager, request)
++        for index in self._window(manager, num_tokens):
++            if index < len(blocks) and self._hash_block(manager, hashes, index, blocks[index]):
++                self.final_windows += 1
++
++    # -- statistics -----------------------------------------------------------------------------------------------
++    def retained_scopes(self) -> list[str]:
++        """The lines of work with a retained context and no request in flight, least recently active first."""
++        return [scope for scope in self.records if not self.active.get(scope)]
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -3300,6 +3300,10 @@ class Scheduler(SchedulerInterface):
+                 )
+                 self.finished_recving_kv_req_ids.discard(request.request_id)
+                 self.failed_recving_kv_req_ids.discard(request.request_id)
++                # Its num_computed_tokens counts tokens whose KV was still being
++                # loaded into its blocks: the prefix cache never keeps a window of
++                # them under its line of work (ScopeRetention.before_free).
++                request.remote_load_unconfirmed = True
+ 
+             request.status = finished_status
+             self._free_request(request, delay_free_blocks=delay_free_blocks)
+@@ -3686,6 +3690,7 @@ class Scheduler(SchedulerInterface):
+                 0, request.num_computed_tokens - request.num_in_flight_tokens
+             ),
+             num_prompt_tokens=request.num_prompt_tokens,
++            request=request,
+         )
+ 
+         block_ids = self.kv_cache_manager.get_block_ids_for_computed_tokens(
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -3,7 +3,7 @@
+ import itertools
+ from abc import ABC, abstractmethod
+ from collections import defaultdict
+-from collections.abc import Iterable, Sequence
++from collections.abc import Callable, Iterable, Sequence
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, Any, ClassVar, Final
+ 
+@@ -246,6 +246,14 @@ class SingleTypeKVCacheManager(ABC):
+ 
+         self.kv_cache_group_id = kv_cache_group_id
+         self._null_block = block_pool.null_block
++        # Told of the (index, block) pairs a running request releases, before and
++        # after they are freed (kv_scope retention, vllm/v1/core/kv_scope_retention.py).
++        self.on_blocks_releasing: (
++            Callable[[list[tuple[int, KVCacheBlock]]], None] | None
++        ) = None
++        self.on_blocks_released: (
++            Callable[[list[tuple[int, KVCacheBlock]]], None] | None
++        ) = None
+         # ``CacheConfig.enable_mamba_shared_prefix_checkpoint``, narrowed and set
+         # by ``KVCacheManager``; only a prefix-caching Mamba group ever gets it.
+         self.shared_prefix_checkpoint = False
+@@ -811,13 +819,19 @@ class SingleTypeKVCacheManager(ABC):
+         last_block = min(last_block, len(blocks))
+ 
+         freed: list[KVCacheBlock] = []
++        released: list[tuple[int, KVCacheBlock]] = []
+         for i in range(last_block - 1, first_block - 1, -1):
+             if blocks[i] == self._null_block:
+                 break
+             freed.append(blocks[i])
++            released.append((i, blocks[i]))
+             blocks[i] = self._null_block
+         if freed:
++            if self.on_blocks_releasing is not None:
++                self.on_blocks_releasing(released)
+             self.block_pool.free_blocks(freed)
++            if self.on_blocks_released is not None:
++                self.on_blocks_released(released)
+ 
+     def remove_skipped_blocks(
+         self,
+diff --git a/vllm/v1/request.py b/vllm/v1/request.py
+--- a/vllm/v1/request.py
++++ b/vllm/v1/request.py
+@@ -219,6 +219,10 @@ class Request:
+         # in the (sparse) prefix cache; 0 means none. Set at admission for
+         # hybrid/Mamba models when a shared prefix is detected (Marconi-style).
+         self.shared_prefix_boundary = 0
++        # True once the request was finished while its KV was still being loaded
++        # from an external tier: its computed-token count is then not what its
++        # blocks hold (kv_scope retention publishes no window of them).
++        self.remote_load_unconfirmed = False
+         # DeepSeek-V4.1 only: SWA bounded replay. The request holds no
+         # sliding-window KV below this position; 0 when nothing replays.
+         self.replay_start = 0

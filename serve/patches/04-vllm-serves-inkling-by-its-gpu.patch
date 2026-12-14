@@ -1,0 +1,335 @@
+diff --git a/vllm/entrypoints/cli/inkling_serve.py b/vllm/entrypoints/cli/inkling_serve.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/entrypoints/cli/inkling_serve.py
+@@ -0,0 +1,315 @@
++# SPDX-License-Identifier: Apache-2.0
++"""In the Inkling-2-Mini image, `vllm serve` with no argument is the Inkling server.
++
++The image marks itself with MARKER. There, `vllm serve` alone checks what the plan needs before anything loads,
++chooses the plan by the one GPU it sees, and hands vLLM the plan's settings as if typed after `vllm serve`. Any
++argument, any setting that would put a conversation in a log or on a disk, a second GPU, an unknown GPU, a driver
++older than DRIVER, a container smaller than the plan, a missing or mismatched TLS pair, a port that is no port and
++a model that is not Inkling-2-Mini each stop it with one line saying what to do (decisions D15-D17). Anywhere else
++vLLM is unchanged.
++
++The one thing given at launch is the port, INKLING_PORT (DEFAULT_PORT unset), and, for a container that shares its
++node's network, INKLING_LISTEN, the one address to answer on.
++
++Standard library only: the self-check reads PLANS from this file.
++"""
++
++from __future__ import annotations
++
++import ipaddress
++import json
++import os
++import ssl
++import subprocess
++import sys
++from dataclasses import dataclass
++
++MARKER = "/opt/inkling/serves/inkling-2-mini"
++MODEL = "/model"
++SERVED_NAME = "inkling-2-mini"
++# The window served (prompt + output): the agent kit's (D16), not the model's trained 1,048,576.
++CONTEXT = 131072
++DEFAULT_PORT = 6873
++TLS = "/run/inkling-tls"
++# The image's CUDA 13.0 needs driver 580+.
++DRIVER = 580
++# Images per request, and the largest side an image may have (D18: the maker's stated range, never resized).
++IMAGES_PER_REQUEST = 256
++SSE_KEEP_ALIVE_SECONDS = 5
++REASONING_EFFORT_DEFAULT = 0.9  # D14
++
++
++@dataclass(frozen=True)
++class Plan:
++    name: str
++    gpu_names: tuple[str, ...]
++    # nvidia-smi's memory.total, MiB: a GPU outside it is not this plan's.
++    memory_mib: tuple[int, int]
++    compute_cap: str
++    max_num_seqs: int
++    max_num_batched_tokens: int
++    gpu_memory_utilization: float
++    # GiB of pinned host RAM for users' KV cache (vLLM's native CPU offloading), 0 for none.
++    kv_offloading_gib: int
++    # The container's memory limit and /dev/shm the plan is sized for (GiB): the tier lives in /dev/shm.
++    memory_gib: int
++    shm_gib: int
++    # Whether the plan's figures were measured on such a GPU (True) or derived from the model's sizes (False).
++    measured: bool
++
++
++PLANS = (
++    Plan("rtx-pro-6000",
++         ("NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
++          "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"),
++         (90000, 99000), "12.0", max_num_seqs=64, max_num_batched_tokens=8192, gpu_memory_utilization=0.92,
++         kv_offloading_gib=0, memory_gib=24, shm_gib=2, measured=False),
++    Plan("b200", ("NVIDIA B200",), (175000, 185000), "10.0",
++         max_num_seqs=256, max_num_batched_tokens=16384, gpu_memory_utilization=0.92,
++         kv_offloading_gib=256, memory_gib=288, shm_gib=258, measured=False),
++    Plan("rtx-5090", ("NVIDIA GeForce RTX 5090",), (31000, 33000), "12.0",
++         max_num_seqs=8, max_num_batched_tokens=1024, gpu_memory_utilization=0.92,
++         kv_offloading_gib=0, memory_gib=24, shm_gib=2, measured=True),
++)
++
++# Settings that would put a conversation in vLLM's log or on a disk, each with the value that does.
++CONTENT_SWITCHES = (
++    ("VLLM_LOGGING_LEVEL", lambda v: v.strip().upper() not in ("INFO", "WARNING", "WARN", "ERROR", "CRITICAL", "FATAL"),
++     "only INFO, WARNING, ERROR or CRITICAL keep requests out of vLLM's log (DEBUG prints prompts and answers)"),
++    ("VLLM_LOGGING_CONFIG_PATH", lambda v: v != "",
++     "a logging configuration of its own decides what vLLM logs, and at what level"),
++    ("VLLM_DEBUG_LOG_API_SERVER_RESPONSE", lambda v: v.strip().lower() == "true",
++     "vLLM then logs the body of every response"),
++    ("VLLM_SERVER_DEV_MODE", lambda v: v.strip() not in ("", "0"),
++     "vLLM then logs each refused request's traceback, the request's values in it"),
++    ("VLLM_USE_RUST_FRONTEND", lambda v: v.strip() not in ("", "0"),
++     "the Rust frontend is not this server's (D4)"),
++    ("CUDA_ENABLE_COREDUMP_ON_EXCEPTION", lambda v: v.strip() not in ("", "0"),
++     "a GPU fault would then write the GPU's memory, users' KV cache in it, to a file"),
++)
++
++# The checkpoint's identity as its config.json states it (the files' bytes are checked against the manifest the
++# image carries before anything loads, by the image's own check).
++EXPECTED_CONFIG = {
++    "architectures": ["Inkling2LoopForConditionalGeneration"],
++    "model_type": "inkling2_loop",
++    "num_hidden_layers": 24,
++    "loop_passes": 3,
++}
++
++GIB = 1 << 30
++MEMORY_LIMIT_FILES = ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes")
++UNLIMITED = 1 << 62
++
++
++def stop(message: str) -> None:
++    """The refusal: one line, the log's last, then the exit."""
++    print(f"inkling-2-mini: STOPPED: {message}", file=sys.stderr, flush=True)
++    sys.exit(2)
++
++
++def say(message: str) -> None:
++    print(f"inkling-2-mini: {message}", file=sys.stderr, flush=True)
++
++
++def the_gpu() -> dict[str, str]:
++    given = "give it one GPU (docker run --gpus device=<index>; on the B200, GPU 3), then start it again"
++    try:
++        out = subprocess.run(
++            ["nvidia-smi", "--query-gpu=name,memory.total,memory.used,compute_cap,driver_version",
++             "--format=csv,noheader,nounits"],
++            check=True, capture_output=True, text=True).stdout.strip().splitlines()
++    except FileNotFoundError:
++        stop(f"no GPU is visible in this container (it was given none, so it has no nvidia-smi): {given}")
++    except subprocess.CalledProcessError as error:
++        said = (error.stderr or error.stdout or "").strip().splitlines()
++        stop(f"nvidia-smi sees no usable GPU (exit {error.returncode}: {said[-1] if said else 'no output'}): {given}")
++    if len(out) != 1:
++        stop(f"this container sees {len(out)} GPUs; the server runs on one: {given}")
++    name, memory, used, capability, driver = (f.strip() for f in out[0].split(","))
++    return {"name": name, "memory": memory, "used": used, "capability": capability, "driver": driver}
++
++
++def plan_for(gpu: dict[str, str]) -> Plan:
++    for plan in PLANS:
++        low, high = plan.memory_mib
++        if gpu["name"] in plan.gpu_names and low <= int(gpu["memory"]) <= high \
++                and gpu["capability"] == plan.compute_cap:
++            if int(gpu["driver"].split(".")[0]) < DRIVER:
++                stop(f"driver {gpu['driver']}: the image needs CUDA 13.0 (driver {DRIVER}+). Update the node's NVIDIA "
++                     "driver, then start it again")
++            return plan
++    known = "; ".join(f"{p.name}: {', '.join(p.gpu_names)}" for p in PLANS)
++    stop(f"no plan for this GPU ({gpu['name']}, {gpu['memory']} MiB, SM {gpu['capability']}); the plans are {known}")
++    raise AssertionError
++
++
++def check_gpu_free(gpu: dict[str, str], plan: Plan) -> None:
++    total, used = int(gpu["memory"]), int(gpu["used"])
++    if total - used - 512 < plan.gpu_memory_utilization * total:
++        stop(f"the GPU has {used} MiB of its {total} MiB in use already, and this server takes "
++             f"{plan.gpu_memory_utilization:.0%} of it: give it a GPU nothing else uses, then start it again")
++
++
++def memory_limit() -> int | None:
++    for path in MEMORY_LIMIT_FILES:
++        try:
++            raw = open(path).read().strip()
++        except OSError:
++            continue
++        if raw == "max" or int(raw) >= UNLIMITED:
++            return None
++        return int(raw)
++    return None
++
++
++def shm_bytes() -> int:
++    st = os.statvfs("/dev/shm")
++    return st.f_blocks * st.f_frsize
++
++
++def check_container(plan: Plan) -> None:
++    limit = memory_limit()
++    fix = (f"give it the plan's settings or more (docker run --memory {plan.memory_gib}g --memory-swap "
++           f"{plan.memory_gib}g --shm-size {plan.shm_gib}g), then start it again")
++    if limit is None:
++        stop(f"the container has no memory limit; the {plan.name} plan is sized for {plan.memory_gib} GiB: {fix}")
++    if limit < plan.memory_gib * GIB:
++        stop(f"the container's memory limit is {limit / GIB:.1f} GiB, under the {plan.name} plan's "
++             f"{plan.memory_gib} GiB: {fix}")
++    if shm_bytes() < plan.shm_gib * GIB - (64 << 20):
++        stop(f"/dev/shm is {shm_bytes() / GIB:.1f} GiB, under the {plan.name} plan's {plan.shm_gib} GiB: {fix}")
++
++
++def the_port() -> str:
++    value = os.environ.get("INKLING_PORT")
++    if value is None:
++        return str(DEFAULT_PORT)
++    if not value.isdigit() or not 1 <= int(value) <= 65535:
++        stop(f"INKLING_PORT is '{value}', not a port (1 to 65535): the port this server listens on, "
++             f"{DEFAULT_PORT} when unset")
++    return str(int(value))
++
++
++def the_host() -> str:
++    value = os.environ.get("INKLING_LISTEN")
++    if value is None:
++        return "0.0.0.0"
++    try:
++        address = ipaddress.IPv4Address(value)
++    except ValueError:
++        stop(f"INKLING_LISTEN is '{value}', not an IPv4 address: the one address of this container to answer on")
++    return str(address)
++
++
++def the_tls() -> tuple[str, str]:
++    cert, key = os.path.join(TLS, "tls.crt"), os.path.join(TLS, "tls.key")
++    fix = f"mount the server's certificate and key as {TLS}/tls.crt and tls.key (docker run -v <dir>:{TLS}:ro)"
++    for path in (cert, key):
++        if not os.path.isfile(path):
++            stop(f"{path} is missing: {fix}")
++    try:
++        ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(cert, key)
++    except (ssl.SSLError, OSError) as error:
++        stop(f"{cert} and {key} are not a certificate and its key ({type(error).__name__}): {fix}")
++    return cert, key
++
++
++def check_model() -> None:
++    path = os.path.join(MODEL, "config.json")
++    try:
++        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
++    except OSError as error:
++        stop(f"{path} cannot be opened ({type(error).__name__}): mount Inkling-2-Mini's folder at {MODEL}")
++    with os.fdopen(fd, "rb") as f:
++        raw = f.read(8 << 20)
++    try:
++        config = json.loads(raw)
++    except ValueError:
++        stop(f"{path} is not JSON: mount Inkling-2-Mini's folder at {MODEL}")
++    text = config.get("text_config") if isinstance(config, dict) else None
++    loop = text.get("loop_config") if isinstance(text, dict) else None
++    seen = {
++        "architectures": config.get("architectures") if isinstance(config, dict) else None,
++        "model_type": config.get("model_type") if isinstance(config, dict) else None,
++        "num_hidden_layers": text.get("num_hidden_layers") if isinstance(text, dict) else None,
++        "loop_passes": loop.get("num_passes") if isinstance(loop, dict) else None,
++    }
++    if seen != EXPECTED_CONFIG:
++        stop(f"the model at {MODEL} is not Inkling-2-Mini ({seen}): mount thinkingmachines/Inkling-2-Mini at "
++             f"c9d028302cd0 there")
++    if not os.path.isfile(os.path.join(MODEL, "hf_quant_config.json")):
++        stop(f"{MODEL}/hf_quant_config.json is missing: the experts' precisions are declared there")
++
++
++def check_switches() -> None:
++    for name, bad, why in CONTENT_SWITCHES:
++        value = os.environ.get(name)
++        if value is not None and bad(value):
++            stop(f"{name}={value!r} is set: {why}. Remove it, then start it again")
++
++
++def tier_gib(plan: Plan) -> int:
++    """The plan's CPU tier, held to what /dev/shm and the memory limit leave beside the server's own memory."""
++    if plan.kv_offloading_gib == 0:
++        return 0
++    own_memory = plan.memory_gib - plan.kv_offloading_gib
++    own_shm = plan.shm_gib - plan.kv_offloading_gib
++    limit = memory_limit() or 0
++    room = min(limit // GIB - own_memory, shm_bytes() // GIB - own_shm)
++    return max(0, min(plan.kv_offloading_gib, room))
++
++
++def args_for(plan: Plan, port: str, host: str, cert: str, key: str) -> list[str]:
++    args = [
++        MODEL,
++        "--served-model-name", SERVED_NAME,
++        "--host", host, "--port", port,
++        "--ssl-certfile", cert, "--ssl-keyfile", key, "--ssl-cert-reqs", "0", "--enable-ssl-refresh",
++        "--allowed-origins", "[]",
++        "--api-server-count", "1",
++        "--disable-uvicorn-access-log",
++        "--disable-fastapi-docs",
++        "--generation-config", MODEL,
++        "--enable-auto-tool-choice",
++        "--tool-call-parser", "inkling",
++        "--reasoning-parser", "inkling",
++        "--default-chat-template-kwargs", json.dumps({"reasoning_effort": REASONING_EFFORT_DEFAULT}),
++        "--max-model-len", str(CONTEXT),
++        "--kv-cache-dtype", "auto",
++        "--enable-prefix-caching",
++        "--limit-mm-per-prompt", json.dumps({"image": IMAGES_PER_REQUEST, "video": 0, "audio": 0}),
++        "--mm-processor-cache-gb", "1",
++        "--enable-prompt-tokens-details",
++        "--structured-outputs-config", json.dumps({"backend": "xgrammar"}),
++        "--gpu-memory-utilization", str(plan.gpu_memory_utilization),
++        "--max-num-seqs", str(plan.max_num_seqs),
++        "--max-num-batched-tokens", str(plan.max_num_batched_tokens),
++        "--max-num-queued-reqs", str(2 * plan.max_num_seqs),
++    ]
++    tier = tier_gib(plan)
++    if tier:
++        args += ["--kv-offloading-size", str(tier), "--kv-offloading-backend", "native", "--kv-cache-metrics"]
++    return args
++
++
++def settle(argv: list[str]) -> list[str]:
++    """`vllm serve` alone in the Inkling image -> the plan's command line; any other command line unchanged."""
++    if not os.path.exists(MARKER) or argv[1:2] != ["serve"]:
++        return argv
++    if len(argv) > 2:
++        stop("in this image `vllm serve` takes no argument: the server's settings are its plan's, chosen by its GPU "
++             "(INKLING_PORT and INKLING_LISTEN, given in the environment, are the only choices at launch)")
++    check_switches()
++    port, host = the_port(), the_host()
++    cert, key = the_tls()
++    check_model()
++    gpu = the_gpu()
++    plan = plan_for(gpu)
++    check_gpu_free(gpu, plan)
++    check_container(plan)
++    tier = tier_gib(plan)
++    say(f"plan {plan.name} on {gpu['name']} (driver {gpu['driver']}): {CONTEXT} tokens, {plan.max_num_seqs} "
++        f"sequences, {plan.max_num_batched_tokens}-token steps, {plan.gpu_memory_utilization:.0%} of the GPU, "
++        f"CPU tier {tier} GiB; listening on {host}:{port} over TLS")
++    return [argv[0], "serve", *args_for(plan, port, host, cert, key)]
+diff --git a/vllm/entrypoints/cli/main.py b/vllm/entrypoints/cli/main.py
+--- a/vllm/entrypoints/cli/main.py
++++ b/vllm/entrypoints/cli/main.py
+@@ -37,6 +37,11 @@ def maybe_run_omni() -> bool:
+ 
+ 
+ def main():
++    # In the Inkling-2-Mini image, `vllm serve` alone is the Inkling server: its plan by its GPU, its checks before
++    # anything loads, its settings as if typed after `vllm serve` (inkling_serve.py, D15). Elsewhere unchanged.
++    from vllm.entrypoints.cli.inkling_serve import settle
++
++    sys.argv = settle(sys.argv)
+     if maybe_run_omni():
+         return
+ 

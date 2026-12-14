@@ -1,0 +1,76 @@
+diff --git a/vllm/entrypoints/launchers/utils/server_utils.py b/vllm/entrypoints/launchers/utils/server_utils.py
+--- a/vllm/entrypoints/launchers/utils/server_utils.py
++++ b/vllm/entrypoints/launchers/utils/server_utils.py
+@@ -87,6 +87,17 @@ async def lifespan(app: FastAPI):
+         else:
+             task = None
+ 
++        # In the Inkling image: the watchdogs (D30) and the readings' sampler (D20), from the start.
++        from vllm.entrypoints.serve.utils import watchdog
++
++        watchdog_task = watchdog.start(app)
++        if watchdog_task is not None:
++            _running_tasks.add(watchdog_task)
++            watchdog_task.add_done_callback(_running_tasks.remove)
++            from vllm.entrypoints.serve.instrumentator.load_balancer_stats import start_sampler
++
++            start_sampler(app)
++
+         # Mark the startup heap as static so that it's ignored by GC.
+         # Reduces pause times of oldest generation collections.
+         freeze_gc_heap()
+diff --git a/vllm/entrypoints/serve/utils/watchdog.py b/vllm/entrypoints/serve/utils/watchdog.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/entrypoints/serve/utils/watchdog.py
+@@ -0,0 +1,50 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The server's watchdogs (D30; the reference's patches 50 and 60).
++
++A hung engine is found by asking it: every TICK seconds the API process puts the engine a trivial question
++(`is_sleeping`), which an engine answers between two steps; one it has not answered in ENGINE_HUNG seconds ends
++the server, so its container's restart policy starts it again. Nothing is read off the requests it holds.
++
++An API process whose event loop stops running is found by faulthandler's timer, a thread of C, put back every tick:
++after API_STALLED seconds without a tick it writes the threads' frames (functions and lines, no values) and exits.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import faulthandler
++import os
++import sys
++import time
++
++TICK = 30.0
++ENGINE_HUNG = 300.0
++API_STALLED = 300.0
++
++
++def _end(reason: str) -> None:
++    print(f"inkling-2-mini: watchdog: {reason}; ending the server for its restart policy to start it again",
++          file=sys.stderr, flush=True)
++    os._exit(1)
++
++
++async def run(engine_client) -> None:
++    faulthandler.enable(file=sys.stderr, all_threads=True)
++    asked_since: float | None = None
++    pending: asyncio.Future | None = None
++    while True:
++        faulthandler.dump_traceback_later(API_STALLED, exit=True, file=sys.stderr)
++        if pending is None or pending.done():
++            if pending is not None and pending.exception() is not None:
++                _end(f"the engine failed a liveness question ({type(pending.exception()).__name__})")
++            pending = asyncio.ensure_future(engine_client.engine_core.call_utility_async("is_sleeping"))
++            asked_since = time.monotonic()
++        elif time.monotonic() - asked_since > ENGINE_HUNG:
++            _end(f"the engine has not answered a liveness question in {ENGINE_HUNG:.0f} s")
++        await asyncio.sleep(TICK)
++
++
++def start(app) -> asyncio.Task | None:
++    if not os.path.exists("/opt/inkling/serves/inkling-2-mini"):
++        return None
++    return asyncio.create_task(run(app.state.engine_client))

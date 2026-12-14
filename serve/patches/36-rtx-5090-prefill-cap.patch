@@ -1,0 +1,44 @@
+diff --git a/vllm/entrypoints/cli/inkling_serve.py b/vllm/entrypoints/cli/inkling_serve.py
+--- a/vllm/entrypoints/cli/inkling_serve.py
++++ b/vllm/entrypoints/cli/inkling_serve.py
+@@ -60,6 +60,9 @@ class Plan:
+     shm_gib: int
+     # Whether the plan's figures were measured on such a GPU (True) or derived from the model's sizes (False).
+     measured: bool
++    # The most prompt tokens one request prefills in a step while another request runs or waits (vLLM's
++    # long_prefill_token_threshold; alone, a request takes the whole step), 0 for no cap (D51).
++    long_prefill_token_threshold: int = 0
+ 
+ 
+ PLANS = (
+@@ -73,7 +76,7 @@ PLANS = (
+          kv_offloading_gib=256, memory_gib=288, shm_gib=258, measured=False),
+     Plan("rtx-5090", ("NVIDIA GeForce RTX 5090",), (31000, 33000), "12.0",
+          max_num_seqs=8, max_num_batched_tokens=1024, gpu_memory_utilization=0.92,
+-         kv_offloading_gib=0, memory_gib=24, shm_gib=2, measured=True),
++         kv_offloading_gib=0, memory_gib=24, shm_gib=2, measured=True, long_prefill_token_threshold=640),
+ )
+ 
+ # Settings that would put a conversation in vLLM's log or on a disk, each with the value that does.
+@@ -294,6 +297,9 @@ def args_for(plan: Plan, port: str, host: str, cert: str, key: str) -> list[str]
+         "--max-num-batched-tokens", str(plan.max_num_batched_tokens),
+         "--max-num-queued-reqs", str(2 * plan.max_num_seqs),
+     ]
++    if plan.long_prefill_token_threshold:
++        # Fixed, never the adaptive floor: the statistics report this figure as the scheduler's (D20, D51).
++        args += ["--long-prefill-token-threshold", str(plan.long_prefill_token_threshold)]
+     tier = tier_gib(plan)
+     if tier:
+         args += ["--kv-offloading-size", str(tier), "--kv-offloading-backend", "native", "--kv-cache-metrics"]
+@@ -418,7 +424,10 @@ def settle(argv: list[str]) -> list[str]:
+     # The statistics say the plan (D20).
+     os.environ["INKLING_PLAN"] = plan.name
+     say(f"plan {plan.name} on {gpu['name']} (driver {gpu['driver']}): {CONTEXT} tokens, {plan.max_num_seqs} "
+-        f"sequences, {plan.max_num_batched_tokens}-token steps, {plan.gpu_memory_utilization:.0%} of the GPU, "
++        f"sequences, {plan.max_num_batched_tokens}-token steps"
++        + (f" ({plan.long_prefill_token_threshold} of a prompt beside other requests)"
++           if plan.long_prefill_token_threshold else "")
++        + f", {plan.gpu_memory_utilization:.0%} of the GPU, "
+         f"CPU tier {tier} GiB; listening on {host}:{port} over TLS")
+     say(model_said)
+     return [argv[0], "serve", *args_for(plan, port, host, cert, key)]

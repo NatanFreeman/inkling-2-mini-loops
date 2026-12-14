@@ -1,0 +1,208 @@
+diff --git a/vllm/entrypoints/openai/responses/serving.py b/vllm/entrypoints/openai/responses/serving.py
+--- a/vllm/entrypoints/openai/responses/serving.py
++++ b/vllm/entrypoints/openai/responses/serving.py
+@@ -319,6 +319,9 @@ class OpenAIServingResponses(GenerateBaseServing):
+     ):
+         # The fields this server refuses are refused first, before anything reads them (D22).
+         served_fields.check(request)
++        # The response runs under an id of the server's own, never the caller's
++        # request_id field (D39, the reference's patch 64).
++        request.request_id = f"resp_{random_uuid()}"
+         return await self._with_kv_transfer_rejection_cleanup(
+             self._create_responses(request, raw_request), request, raw_request
+         )
+diff --git a/vllm/entrypoints/serve/engine/serving.py b/vllm/entrypoints/serve/engine/serving.py
+--- a/vllm/entrypoints/serve/engine/serving.py
++++ b/vllm/entrypoints/serve/engine/serving.py
+@@ -136,13 +136,12 @@ class BaseServing:
+     def _base_request_id(
+         raw_request: Request | None, default: str | None = None
+     ) -> str | None:
+-        """Pulls the request id to use from a header, if provided."""
+-        if raw_request is not None and (
+-            (req_id := raw_request.headers.get("X-Request-Id")) is not None
+-        ):
+-            return req_id
+-
+-        return random_uuid() if default is None else default
++        """The id a request runs under: always one of the server's own (D39, the
++        reference's patch 64). A caller's X-Request-Id header or request_id field
++        is never used: it would come back in the answer and name the request in
++        the server's log, and a chosen id can be another request's."""
++        del raw_request, default
++        return random_uuid()
+ 
+     def _get_message_types(self, request: AnyRequest | AnyPoolingRequest) -> set[str]:
+         """Retrieve the set of types from message content dicts up
+diff --git a/vllm/entrypoints/serve/exception_handling/error_response.py b/vllm/entrypoints/serve/exception_handling/error_response.py
+--- a/vllm/entrypoints/serve/exception_handling/error_response.py
++++ b/vllm/entrypoints/serve/exception_handling/error_response.py
+@@ -12,6 +12,16 @@ from .utils import sanitize_message
+ logger = init_logger(__name__)
+ 
+ 
++def _unexpected(exc: Exception, status_code: HTTPStatus) -> str:
++    """What an answer says of an exception whose words are not this server's to
++    give out (D39, the reference's patch 78): its class, a name in the code, and
++    that its words are not given. Its words, in which a path, a value of another
++    request or a person's own text may be, stay with the server: nothing here asks
++    the exception for them."""
++    where = "while reading the request" if status_code == HTTPStatus.BAD_REQUEST else "in the server"
++    return f"{type(exc).__name__} {where}. Its own words are not given in this answer."
++
++
+ def create_error_response(
+     message: str | Exception,
+     err_type: str = "BadRequestError",
+@@ -19,10 +29,14 @@ def create_error_response(
+     param: str | None = None,
+ ) -> ErrorResponse:
+     exc: Exception | None = None
++    # Whether the exception's words are this server's own for this request: a
++    # client error (its own words), an admission refusal, a generation error, a
++    # template's complaint. Any other exception says only what it was (D39).
++    own_words = True
++    described: str | None = None
+ 
+     if isinstance(message, Exception):
+         exc = message
+-        message = str(exc)
+         from pydantic import ValidationError
+ 
+         if isinstance(exc, ValidationError):
+@@ -30,10 +44,8 @@ def create_error_response(
+             # validation is, with nothing of the caller's (ref patch 65).
+             from .handlers.validation import describe_errors
+ 
+-            message = describe_errors(exc.errors())
+-        logger.debug(
+-            "create_error_response called with %s: %s", type(exc).__name__, exc
+-        )
++            described = describe_errors(exc.errors())
++        logger.debug("create_error_response called with %s", type(exc).__name__)
+ 
+         from vllm.exceptions import (
+             GracefulHTTPError,
+@@ -78,22 +90,25 @@ def create_error_response(
+             err_type = "InternalServerError"
+             status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+             param = None
+-            message = exc.CLIENT_MESSAGE
++            described = exc.CLIENT_MESSAGE
+         elif isinstance(exc, VLLMServerError):
+             # Any other server-caused error defaults to 500.
+             err_type = "InternalServerError"
+             status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+             param = None
++            own_words = False
+         # Fallback for raw exceptions not yet migrated to VLLMError.
+         # TODO(zqzten): remove these fallback handlers after migration to VLLMError
+         elif isinstance(exc, (ValueError, TypeError, OverflowError)):
+             err_type = "BadRequestError"
+             status_code = HTTPStatus.BAD_REQUEST
+             param = None
++            own_words = described is not None
+         elif isinstance(exc, NotImplementedError):
+             err_type = "NotImplementedError"
+             status_code = HTTPStatus.NOT_IMPLEMENTED
+             param = None
++            own_words = False
+         elif any(cls.__name__ == "TemplateError" for cls in type(exc).__mro__):
+             # jinja2.TemplateError and its subclasses (avoid importing jinja2)
+             err_type = "BadRequestError"
+@@ -103,6 +118,14 @@ def create_error_response(
+             err_type = "InternalServerError"
+             status_code = HTTPStatus.INTERNAL_SERVER_ERROR
+             param = None
++            own_words = False
++
++        if described is not None:
++            message = described
++        elif own_words:
++            message = str(exc)
++        else:
++            message = _unexpected(exc, status_code)
+ 
+     context_length = getattr(exc, "context_length", None)
+     return ErrorResponse(
+diff --git a/vllm/renderers/inkling.py b/vllm/renderers/inkling.py
+--- a/vllm/renderers/inkling.py
++++ b/vllm/renderers/inkling.py
+@@ -15,6 +15,7 @@ input-processing library (mistral-common style) later.
+ 
+ import contextlib
+ 
++from vllm.exceptions import VLLMValidationError
+ from vllm.config import VllmConfig
+ from vllm.logger import init_logger
+ from vllm.renderers.chat_utils import (
+@@ -173,14 +174,15 @@ class InklingRenderer(BaseHfRenderer[HfTokenizer]):
+                     kwargs.get("reasoning_effort")
+                 ),
+             )
+-        except ValueError:
+-            raise
+-        except (TypeError, KeyError) as e:
+-            # Malformed request content; surface as a request error.
+-            raise ValueError(str(e)) from e
+-        except Exception as e:
++        except (ValueError, TypeError, KeyError) as e:
++            # Malformed request content: a request error in the renderer's own
++            # words, which name what is wrong and never quote it (D39).
++            raise VLLMValidationError(str(e)) from e
++        except Exception:
++            # Anything else is unexpected: its traceback is logged by its cause
++            # and the answer gives no words of it (D39).
+             logger.exception("Error while rendering Inkling chat messages")
+-            raise ValueError(str(e)) from e
++            raise
+ 
+     def get_eos_token_id(self) -> int | None:
+         eos_token_id = super().get_eos_token_id()
+diff --git a/vllm/renderers/inkling_encoding.py b/vllm/renderers/inkling_encoding.py
+--- a/vllm/renderers/inkling_encoding.py
++++ b/vllm/renderers/inkling_encoding.py
+@@ -338,7 +338,9 @@ def _iter_render_parts(content: Any) -> Iterator[tuple[str, str]]:
+         elif ptype in _AUDIO_PART_TYPES:
+             yield ("audio", "")
+         else:
+-            raise ValueError(f"unsupported content part type: {ptype!r}")
++            raise ValueError(
++                "a content part's type is not one this model reads: send text or image parts"
++            )
+ 
+ 
+ def _flatten_text_content(content: Any) -> str:
+@@ -362,8 +364,8 @@ def _expect_role(message: Mapping[str, Any]) -> str:
+     role = message.get("role")
+     if role not in ROLE_MESSAGE_TOKENS:
+         raise ValueError(
+-            f"unsupported Inkling message role {role!r}; "
+-            f"expected one of {sorted(ROLE_MESSAGE_TOKENS)}"
++            "a message's role is not one this model has: send one of "
++            f"{', '.join(sorted(ROLE_MESSAGE_TOKENS))}"
+         )
+     return str(role)
+ 
+@@ -606,7 +608,9 @@ def _inkling2_tool_choice(tool_choice: Any) -> str | _NamedToolChoice:
+         return tool_choice
+     choice = _as_mapping(tool_choice)
+     if choice.get("type") != "function":
+-        raise ValueError(f"unsupported tool_choice: {tool_choice!r}")
++        raise ValueError(
++            "tool_choice must be auto, none, required or a named function"
++        )
+     function = choice.get("function")
+     return _NamedToolChoice(
+         _as_mapping(function)["name"] if function else choice["name"]
+@@ -667,7 +671,9 @@ def _iter_inkling2_parts(content: Any) -> Iterator[tuple[str, str]]:
+         elif ptype in _IMAGE_PART_TYPES:
+             yield ("image", "")
+         else:
+-            raise ValueError(f"unsupported Inkling2 content part type: {ptype!r}")
++            raise ValueError(
++                "a content part's type is not one this model reads: send text or image parts"
++            )
+ 
+ 
+ def _inkling2_effort_text(reasoning_effort: float) -> str:

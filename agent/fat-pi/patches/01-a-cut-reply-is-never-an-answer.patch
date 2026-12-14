@@ -1,0 +1,56 @@
+--- a/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js
++++ b/node_modules/@earendil-works/pi-agent-core/dist/agent-loop.js
+@@ -172,6 +172,26 @@
+     await emit({ type: "agent_end", messages: newMessages });
+ }
+ /**
++ * Inkling (D64): a reply cut by its token limit is not the agent's answer, and is never kept as a turn. Where the
++ * window left the reply less than the model's output limit, it is the window's overflow, which the session compacts
++ * and asks again (a tool call cut there cannot be re-issued in the room that is left); where the reply reached the
++ * output limit (the model reasoning on, or a call longer than the limit), it is a retryable error, which the session
++ * asks again within its retry budget. A cut reply with calls is not sent back closed with half its arguments and an
++ * error for calls never made. Classified before message_end, so the session's retry count and overflow guard, its
++ * file and the JSON event stream all see the error, never a "length" answer.
++ */
++function classifyCutReply(message, config) {
++    if (message.stopReason !== "length")
++        return;
++    const limit = config.model?.maxTokens ?? 0;
++    const output = message.usage?.output ?? 0;
++    const calls = message.content.some((c) => c.type === "toolCall");
++    message.stopReason = "error";
++    message.errorMessage = limit > 0 && output < limit
++        ? `the reply was cut at ${output} tokens, all the window left it: the conversation exceeds the context window`
++        : `the reply was cut at ${output} tokens ${calls ? "in a tool call" : "with no tool call"}: reply cut at its output limit`;
++}
++/**
+  * Stream an assistant response from the LLM.
+  * This is where AgentMessage[] gets transformed to Message[] for the LLM.
+  */
+@@ -228,6 +248,7 @@
+             case "done":
+             case "error": {
+                 const finalMessage = await response.result();
++                classifyCutReply(finalMessage, config);
+                 if (addedPartial) {
+                     context.messages[context.messages.length - 1] = finalMessage;
+                 }
+@@ -243,6 +264,7 @@
+         }
+     }
+     const finalMessage = await response.result();
++    classifyCutReply(finalMessage, config);
+     if (addedPartial) {
+         context.messages[context.messages.length - 1] = finalMessage;
+     }
+--- a/node_modules/@earendil-works/pi-ai/dist/utils/retry.js
++++ b/node_modules/@earendil-works/pi-ai/dist/utils/retry.js
+@@ -20,6 +20,8 @@
+ const RETRYABLE_PROVIDER_ERROR_PATTERN = buildProviderErrorPattern([
+     // Generic provider load, HTTP status, and server-side transient failures.
+     "overloaded",
++    // Inkling (D64): a reply cut at the model's output limit (pi-agent-core's agent loop).
++    "reply cut at its output limit",
+     "rate.?limit",
+     "too many requests",
+     "429",

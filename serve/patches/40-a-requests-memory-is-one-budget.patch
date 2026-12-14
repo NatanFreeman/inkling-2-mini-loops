@@ -1,0 +1,434 @@
+diff --git a/vllm/entrypoints/cli/inkling_serve.py b/vllm/entrypoints/cli/inkling_serve.py
+--- a/vllm/entrypoints/cli/inkling_serve.py
++++ b/vllm/entrypoints/cli/inkling_serve.py
+@@ -70,13 +70,13 @@ PLANS = (
+          ("NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+           "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition"),
+          (90000, 99000), "12.0", max_num_seqs=64, max_num_batched_tokens=8192, gpu_memory_utilization=0.92,
+-         kv_offloading_gib=0, memory_gib=24, shm_gib=2, measured=False),
++         kv_offloading_gib=0, memory_gib=32, shm_gib=2, measured=False),
+     Plan("b200", ("NVIDIA B200",), (175000, 185000), "10.0",
+          max_num_seqs=256, max_num_batched_tokens=16384, gpu_memory_utilization=0.92,
+          kv_offloading_gib=256, memory_gib=288, shm_gib=258, measured=False),
+     Plan("rtx-5090", ("NVIDIA GeForce RTX 5090",), (31000, 33000), "12.0",
+          max_num_seqs=8, max_num_batched_tokens=1024, gpu_memory_utilization=0.92,
+-         kv_offloading_gib=0, memory_gib=24, shm_gib=2, measured=True, long_prefill_token_threshold=640),
++         kv_offloading_gib=0, memory_gib=32, shm_gib=2, measured=True, long_prefill_token_threshold=640),
+ )
+ 
+ # Settings that would put a conversation in vLLM's log or on a disk, each with the value that does.
+diff --git a/vllm/entrypoints/launchers/app.py b/vllm/entrypoints/launchers/app.py
+--- a/vllm/entrypoints/launchers/app.py
++++ b/vllm/entrypoints/launchers/app.py
+@@ -91,6 +91,10 @@ def build_app(
+     # vllm/entrypoints/serve/utils/request_bounds.py).
+     from vllm.entrypoints.serve.utils.request_bounds import RequestBodyBounds
+ 
++    # The one budget of what the requests hold, sized by the container (D55).
++    from vllm.entrypoints.serve.utils.request_bounds import configure as size_request_memory
++
++    size_request_memory(args)
+     app.add_middleware(RequestBodyBounds)
+     # The routes are chosen last, after everything that can add one. The
+     # SageMaker package's bootstrap (upstream's last step, which mounts its own
+diff --git a/vllm/entrypoints/serve/utils/request_bounds.py b/vllm/entrypoints/serve/utils/request_bounds.py
+--- a/vllm/entrypoints/serve/utils/request_bounds.py
++++ b/vllm/entrypoints/serve/utils/request_bounds.py
+@@ -23,6 +23,7 @@ a body and the bytes of all in flight, to these numbers or wider.
+ 
+ from __future__ import annotations
+ 
++import gc
+ import re
+ from http import HTTPStatus
+ from typing import Any
+@@ -32,6 +33,10 @@ from starlette.responses import JSONResponse
+ from vllm.entrypoints.cli.inkling_serve import CONTEXT, IMAGES_PER_REQUEST
+ from vllm.entrypoints.serve.exception_handling.error_response import create_error_response
+ from vllm.exceptions import GracefulHTTPError, QueueOverflowError
++from vllm.logger import init_logger
++from vllm.utils.memory_budget import MemoryBudget, budget_for
++
++logger = init_logger(__name__)
+ 
+ # Text. The longest token of Inkling-2-Mini's vocabulary, in bytes (46, of its 200,058 tokens: `tiktoken/tokenizer.model`
+ # read whole, evidence.md), and the most bytes JSON spends on one byte of text (a character written as \u00XX): so the
+@@ -61,6 +66,38 @@ IMAGES_BYTES = (
+ BODY_BYTES_MAX = TEXT_BYTES + IMAGES_BYTES
+ IN_FLIGHT_BYTES_MAX = 2 * BODY_BYTES_MAX
+ 
++# The memory the requests of this server hold, all of it (vllm/utils/memory_budget.py, D55): the bytes of the bodies in
++# flight (counted here), the pictures decoded from them (counted where they are decoded) and what the pictures became
++# (counted where they are processed). A body is held with the text parsed from it (the request's JSON, whose strings
++# are as long as the body's: the base64 of a picture is a string of its length, and the picture's bytes another 3/4
++# of it), so each byte of a body counts twice.
++WIRE_FACTOR = 2
++# What the container holds beside its requests and its CPU tier: the engine, the API server and the tokenizer at rest
++# (measured 6.0 to 8.1 GiB through `./inkling check`: 8), and the grammar helpers at their caps (grammar_helpers.HELPERS
++# of grammar_work.HELPER_BYTES each: 2 x 6 GiB).
++REST_BYTES = 8 << 30
++HELPERS_BYTES = 2 * (6 << 30)
++RESERVED_BYTES = REST_BYTES + HELPERS_BYTES
++# Until the server knows its container (`configure`), and where the container has no limit to read: two whole-window
++# bodies (a host with the memory to say so).
++MEMORY = MemoryBudget(WIRE_FACTOR * IN_FLIGHT_BYTES_MAX)
++# A body of this many bytes or more has the cycle collector run when its answer is over (below).
++COLLECT_AFTER_BYTES = 16 << 20
++
++
++def configure(args: Any) -> int:
++    """Size the budget by this server's container (at the app's start, before the first request): the container's
++    memory limit, less the pinned CPU tier it holds (`--kv-offloading-size`, in GiB) and RESERVED_BYTES. Returns the
++    budget."""
++    from vllm.entrypoints.cli.inkling_serve import memory_limit
++
++    gib = getattr(args, "kv_offloading_size", None)
++    tier = int(float(gib) * (1 << 30)) if isinstance(gib, (int, float)) and gib > 0 else 0
++    MEMORY.limit = budget_for(memory_limit(), tier, RESERVED_BYTES, WIRE_FACTOR * IN_FLIGHT_BYTES_MAX)
++    logger.info("The requests of this server may hold %.1f GiB together (their bodies and their pictures).",
++                MEMORY.limit / (1 << 30))
++    return MEMORY.limit
++
+ 
+ # JSON structure. A request's bytes are not what it costs the server to read it: the body is parsed into Python objects, an
+ # object or array of a few bytes becoming some hundreds (a body of 335 MB holding 16 million schema objects grew the API
+@@ -117,10 +154,14 @@ def too_many_containers() -> GracefulHTTPError:
+ 
+ 
+ def too_large(limit: int) -> GracefulHTTPError:
++    whole = (
++        f"its {CONTEXT:,} tokens as text and as images (an image is a token for each 40-by-40 square of its pixels)"
++        if limit >= BODY_BYTES_MAX
++        else "the part of its memory this server gives one request, whatever the request holds"
++    )
+     return GracefulHTTPError(
+-        f"The request's body is over {limit:,} bytes, the most this server reads for one request: its {CONTEXT:,} "
+-        f"tokens as text and as images (an image is a token for each 40-by-40 square of its pixels). Nothing was read "
+-        "past that, and nothing was generated. Send fewer or smaller images, or less text, in a new request.",
++        f"The request's body is over {limit:,} bytes, the most this server reads for one request: {whole}. Nothing "
++        "was read past that, and nothing was generated. Send fewer or smaller images, or less text, in a new request.",
+         HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+     )
+ 
+@@ -128,12 +169,32 @@ def too_large(limit: int) -> GracefulHTTPError:
+ class RequestBodyBounds:
+     """An ASGI middleware: the bytes of a request's body are counted as they arrive (see the module's text)."""
+ 
+-    def __init__(self, app: Any, limit: int | None = None, budget: int | None = None) -> None:
++    def __init__(self, app: Any, limit: int | None = None, budget: int | None = None, factor: int | None = None) -> None:
+         self.app = app
+-        self.limit = BODY_BYTES_MAX if limit is None else limit
+-        self.budget = IN_FLIGHT_BYTES_MAX if budget is None else budget
+-        # The bytes of the bodies of the requests that are being answered now, which one event loop counts (no lock).
+-        self.held = 0
++        # The budget is the server's one (MEMORY: the bodies and the pictures of every request in flight), or one a
++        # test gives. One request's body is held to what the budget could hold of it, each byte counted `factor`
++        # times (WIRE_FACTOR; a budget given counts each once).
++        self.memory = MEMORY if budget is None else MemoryBudget(budget)
++        self.factor = (WIRE_FACTOR if budget is None else 1) if factor is None else factor
++        self._limit = limit
++
++    @property
++    def limit(self) -> int:
++        """The most bytes of one body: the whole-window body, or what the budget could hold of one."""
++        return min(BODY_BYTES_MAX, self.memory.limit // self.factor) if self._limit is None else self._limit
++
++    @property
++    def budget(self) -> int:
++        return self.memory.limit
++
++    @property
++    def held(self) -> int:
++        """The bytes the requests in flight hold, bodies and pictures together."""
++        return self.memory.held
++
++    @held.setter
++    def held(self, value: int) -> None:
++        self.memory.held = value
+ 
+     @staticmethod
+     def declared(scope: Any) -> int | None:
+@@ -159,12 +220,14 @@ class RequestBodyBounds:
+         if declared is not None and declared > self.limit:
+             await self.answer(too_large(self.limit), scope, receive, send)
+             return
+-        if declared is not None and self.held + declared > self.budget:
++        if declared is not None and self.held + declared * self.factor > self.budget:
+             await self.answer(QueueOverflowError(), scope, receive, send)
+             return
+         mine = 0
+         answered = False
+         shape = JsonShape()
++        # This request's bytes of the budget: grown as they arrive, given back when its answer is over.
++        held = self.memory.reserve()
+ 
+         async def counting() -> Any:
+             nonlocal mine, answered
+@@ -172,10 +235,12 @@ class RequestBodyBounds:
+             if message["type"] == "http.request" and not answered:
+                 size = len(message.get("body", b""))
+                 mine += size
+-                self.held += size
+-                error = too_large(self.limit) if mine > self.limit else (
+-                    QueueOverflowError() if self.held > self.budget else None
+-                )
++                error: Exception | None = too_large(self.limit) if mine > self.limit else None
++                if error is None:
++                    try:
++                        held.grow(size * self.factor)
++                    except QueueOverflowError as overflow:
++                        error = overflow
+                 if error is None and shape.feed(message.get("body", b"")) > MAX_JSON_CONTAINERS:
+                     error = too_many_containers()
+                 if error is not None:
+@@ -198,7 +263,12 @@ class RequestBodyBounds:
+             if not answered:
+                 raise
+         finally:
+-            self.held -= mine
++            held.release()
++            if mine >= COLLECT_AFTER_BYTES:
++                # A large body's objects (its bytes, the text parsed from it, its pictures) refer to each other and
++                # are freed only by Python's cycle collector, which counts objects, not bytes: measured, a server at
++                # rest held 2 to 4 GiB of ended requests until it ran. Run now, the memory is the next request's.
++                gc.collect()
+ 
+ 
+ class _Refused(Exception):
+diff --git a/vllm/multimodal/media/image.py b/vllm/multimodal/media/image.py
+--- a/vllm/multimodal/media/image.py
++++ b/vllm/multimodal/media/image.py
+@@ -121,6 +121,22 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
+         }
+ 
+     def load_bytes(self, data: bytes) -> MediaWithBytes[Image.Image]:
++        # What a picture takes is counted in the server's one budget (vllm/utils/memory_budget.py, D55) from before
++        # a pixel is decoded until the decoded picture is gone (it is kept, with its file's bytes, until its request
++        # has been processed): the reservation `_load_bytes` takes is the returned picture's, or given back here
++        # where there is none.
++        held: list = []
++        try:
++            media = self._load_bytes(data, held)
++            for reservation in held:
++                reservation.bind(media)
++            held.clear()
++            return media
++        finally:
++            for reservation in held:
++                reservation.release()
++
++    def _load_bytes(self, data: bytes, held: list) -> MediaWithBytes[Image.Image]:
+         # Read by the rules Inkling's processor decodes the same bytes by (D49): the five formats, a JPEG without
+         # its end marker read, no EXIF turn, 16-bit grey by its high byte; refused in this server's words.
+         image = open_picture(data)
+@@ -142,6 +158,12 @@ class ImageMediaIO(MediaIO[Image.Image | torch.Tensor]):
+             )
+         if self.decoded_budget is not None:
+             self.decoded_budget.charge(w * h * 4)
++        # Counted before a pixel is decoded (the header gave the size): the file's bytes, which are here, the pixels
++        # the decode makes of it and the copy a conversion makes, 4 bytes a pixel each. A server with no room for
++        # it says so (the retryable 503 of a full queue) and nothing of this picture is decoded.
++        from vllm.entrypoints.serve.utils.request_bounds import MEMORY
++
++        held.append(MEMORY.reserve(len(data) + w * h * 8))
+         image = load_picture(image)
+         try:
+             converted = self._convert_image_mode(image)
+diff --git a/vllm/renderers/base.py b/vllm/renderers/base.py
+--- a/vllm/renderers/base.py
++++ b/vllm/renderers/base.py
+@@ -1075,6 +1075,13 @@ class BaseRenderer(ABC, Generic[_T]):
+ 
+         self.update_mm_cache_stats()
+ 
++        if not skip_mm_cache:
++            # What the pictures became is the request's (the gate has given its slot back): counted in the server's
++            # one budget until the input is gone; one that does not fit is the retryable 503 of a full queue (D55).
++            from vllm.renderers.media_hold import hold as hold_media
++
++            hold_media(mm_inputs)
++
+         return mm_inputs
+ 
+     def _process_tokens(
+diff --git a/vllm/renderers/media_hold.py b/vllm/renderers/media_hold.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/renderers/media_hold.py
+@@ -0,0 +1,75 @@
++# SPDX-License-Identifier: Apache-2.0
++"""What a rendered request holds of its pictures, in the server's memory budget until the request is gone (D55; the
++reference's patch 99).
++
++A request that carries pictures has them decoded and processed before the engine sees the request, and the processed
++pixels stay in the request's engine input for as long as the request is there: through the wait for its place and for
++the engine to take it. The gate that bounds the work of decoding (media_gate.py) gives its slot back when the
++rendering is done, so nothing counted those pixels from then on, and requests that waited could hold more of them
++together than the container has (a request of ten 4,096-pixel images holds 1 GB of them). `hold` counts them: the
++bytes of the tensors and arrays of the processed input, taken from the budget the moment the processing ends, and
++given back when the input that holds them is collected, however its request ends (answered, refused, failed,
++cancelled). A request that does not fit is the retryable 503 of a full queue, and what it rendered goes with it.
++"""
++
++from __future__ import annotations
++
++from typing import Any
++
++import numpy as np
++import torch
++
++_DEPTH = 8  # a processed input is a few levels of dicts and lists around its arrays
++# The processed pixels are held twice: by the API server's request, and by the engine's own copy of it (measured:
++# two requests of 1 GB of pixels each took the container 0.7 GiB past what one copy accounts for).
++HELD_COPIES = 2
++
++
++def held_bytes(value: Any, seen: set[int] | None = None, depth: int = 0) -> int:
++    """The bytes of the tensors and arrays in `value` (a dict, list or tuple of them, to a few levels), each counted
++    once."""
++    seen = set() if seen is None else seen
++    if isinstance(value, torch.Tensor):
++        if not value.numel():
++            return 0
++        key = value.untyped_storage().data_ptr()
++        if key in seen:
++            return 0
++        seen.add(key)
++        return value.untyped_storage().nbytes()
++    if isinstance(value, np.ndarray):
++        base = value.base if value.base is not None else value
++        if id(base) in seen:
++            return 0
++        seen.add(id(base))
++        return int(value.nbytes)
++    if depth >= _DEPTH or isinstance(value, (str, bytes, int, float)) or value is None:
++        return 0
++    if hasattr(value, "values") and callable(value.values):
++        return sum(held_bytes(item, seen, depth + 1) for item in value.values())
++    if isinstance(value, (list, tuple)):
++        return sum(held_bytes(item, seen, depth + 1) for item in value)
++    data = getattr(value, "data", None)  # a field element: its tensor is its data
++    if data is not None:
++        return held_bytes(data, seen, depth + 1)
++    return 0
++
++
++def hold(processed: Any) -> int:
++    """Take the bytes of a processed multimodal input (its `mm_kwargs`) from the budget for as long as it is there;
++    the bytes, or QueueOverflowError (the rendering is then dropped by whoever called)."""
++    from vllm.entrypoints.serve.utils.request_bounds import MEMORY
++
++    owner = processed.get("mm_kwargs") if hasattr(processed, "get") else None
++    if owner is None:
++        return 0
++    size = held_bytes(owner)
++    if size <= 0:
++        return 0
++    reservation = MEMORY.reserve(size * HELD_COPIES)
++    try:
++        reservation.bind(owner)
++    except Exception:  # an owner that cannot be weakly referenced holds them no longer than this call
++        reservation.release()
++        raise
++    return size
+diff --git a/vllm/utils/memory_budget.py b/vllm/utils/memory_budget.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/utils/memory_budget.py
+@@ -0,0 +1,96 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The memory this server's requests may hold, all of it in one budget (D55; the reference's patch 99).
++
++A request holds this process's memory in three ways before and while the engine has it: the bytes of its body, from the
++first one read until its answer is over; the pictures decoded from that body, while they are decoded; and what the
++pictures became (the processed pixels of its engine input), for as long as the request is there. Counted apart, each
++was bounded and all together were not: bodies held within their bound could be followed by decodes the container had
++no room for, and the pixels a request kept while it waited for the engine were nobody's (measured: three requests of
++ten 4,096-pixel images each took the container from 8 to 21.7 of its 24 GiB, and sixteen more may wait). One budget
++counts them: a reservation is taken before the bytes are held (a body's as they arrive, a picture's from its header,
++before a pixel is decoded) and given back when whatever holds them ends, however it ends. A reservation that does not
++fit is the retryable 503 the engine's queue gives where it is full: the load balancer tries another server, and what
++the server already holds is untouched.
++
++The budget is what the container has beside everything else it must hold: its pinned CPU tier, and RESERVED_BYTES for
++the engine, the API server and the tokenizer at rest and for the grammar helpers at their own caps. So the bounds add
++up to the container, and no load of requests takes it past its limit.
++"""
++
++from __future__ import annotations
++
++import gc
++import threading
++import weakref
++from typing import Any
++
++from vllm.exceptions import QueueOverflowError
++
++# The least a server holds for its requests, whatever the container says.
++FLOOR_BYTES = 1 << 30
++
++
++def budget_for(container: int | None, tier: int, reserved: int, unknown: int) -> int:
++    """The budget of a container of `container` bytes (None: no limit to read) whose pinned CPU tier takes `tier` and
++    whose other holders take `reserved`: what remains, at least FLOOR_BYTES; `unknown` where the container's memory is
++    not known."""
++    if container is None:
++        return unknown
++    return max(FLOOR_BYTES, container - tier - reserved)
++
++
++class Reservation:
++    """Bytes of the budget one holder has: more may be taken as they are met (a body's), and all are given back at
++    once, once."""
++
++    def __init__(self, budget: MemoryBudget) -> None:
++        self._budget = budget
++        self.size = 0
++        self._released = False
++
++    def grow(self, n: int) -> None:
++        """Take `n` bytes more, or raise QueueOverflowError and take none."""
++        if self._released:
++            raise ValueError("a released reservation was grown")
++        self._budget._take(n)
++        self.size += n
++
++    def release(self) -> None:
++        if not self._released:
++            self._released = True
++            self._budget._give(self.size)
++
++    def bind(self, owner: Any) -> None:
++        """Give the bytes back when `owner` is collected (what holds the bytes is the owner's: the processed pixels,
++        held for as long as the engine input that carries them)."""
++        weakref.finalize(owner, self.release)
++
++
++class MemoryBudget:
++    def __init__(self, limit: int) -> None:
++        self.limit = limit
++        self.held = 0
++        self._lock = threading.Lock()
++
++    def reserve(self, n: int = 0) -> Reservation:
++        """A reservation of `n` bytes, or QueueOverflowError where they do not fit."""
++        reservation = Reservation(self)
++        reservation.grow(n)
++        return reservation
++
++    def _take(self, n: int) -> None:
++        with self._lock:
++            if self.held + n <= self.limit:
++                self.held += n
++                return
++        # What ended requests held may still wait for Python's cycle collector, and with it their reservations
++        # (a request's objects refer to each other): collected now, once, before this one is told there is no room.
++        gc.collect()
++        with self._lock:
++            if self.held + n > self.limit:
++                raise QueueOverflowError()
++            self.held += n
++
++    def _give(self, n: int) -> None:
++        with self._lock:
++            self.held = max(0, self.held - n)

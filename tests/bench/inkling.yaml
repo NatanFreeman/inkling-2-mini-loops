@@ -1,0 +1,17 @@
+# The benchmark run's settings beside mini-swe-agent 2.4.6's own swebench.yaml (D38): the served model through the
+# proxy that gives each conversation its kv_scope, at the server's defaults (the maker's reasoning effort and
+# sampling), every task container capped (this host is shared).
+model:
+  model_name: "openai/inkling-2-mini"
+  cost_tracking: "ignore_errors"
+  model_kwargs:
+    api_base: "http://127.0.0.1:8111/v1"
+    api_key: "none"
+    drop_params: true
+    parallel_tool_calls: true
+    timeout: 3600
+agent:
+  cost_limit: 0
+environment:
+  run_args: ["--rm", "--memory", "6g", "--memory-swap", "6g", "--cpus", "2"]
+  pull_timeout: 3600

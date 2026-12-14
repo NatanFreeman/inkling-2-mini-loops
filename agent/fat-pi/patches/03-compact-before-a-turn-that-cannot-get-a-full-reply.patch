@@ -1,0 +1,65 @@
+diff -ruN a/dist/core/agent-session.js b/dist/core/agent-session.js
+--- a/dist/core/agent-session.js	2026-11-29 10:03:11.778496830 +0200
++++ b/dist/core/agent-session.js	2026-11-29 10:03:11.779667250 +0200
+@@ -15,6 +15,7 @@
+ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+ import { basename, dirname } from "node:path";
+ import { contentText } from "@earendil-works/pi-ai";
++import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
+ import { clampThinkingLevel, cleanupSessionResources, getSupportedThinkingLevels, isContextOverflow, isRetryableAssistantError, modelsAreEqual, resetApiProviders, streamSimple, } from "@earendil-works/pi-ai/compat";
+ import { getThemeByName, theme } from "../modes/interactive/theme/theme.js";
+ import { stripFrontmatter } from "../utils/frontmatter.js";
+@@ -265,7 +266,10 @@
+                 : undefined);
+         this.agent.prepareNextTurnWithContext = async (turn, signal) => {
+             const previousSnapshot = await previousPrepareNextTurnWithContext?.(turn, signal);
+-            const previousContext = previousSnapshot?.context ?? turn.context;
++            let previousContext = previousSnapshot?.context ?? turn.context;
++            if (await this._compactBeforeNextTurn(turn, previousContext)) {
++                previousContext = { ...previousContext, messages: this.agent.state.messages.slice() };
++            }
+             return {
+                 ...previousSnapshot,
+                 context: {
+@@ -278,6 +282,41 @@
+             };
+         };
+     }
++    /**
++     * Inkling: compact within a run, before a request whose prompt would leave the reply less than the model's output
++     * limit. Pi otherwise checks the context only when a run ends, so a long run grows its prompt until the window
++     * cuts a reply short (which patch 01 then turns into an overflow, compacted and asked again): many turns at the
++     * window's edge, slow to prefill, and replies cut part way. The figure is Pi's own: clampMaxTokensToContext is what
++     * sizes the next request. Only when the run goes on (the turn ran tools); at most once per reply; not where the
++     * window is too small for compaction to help.
++     * Returns true when the session was compacted and the next turn must use the agent's new messages.
++     */
++    async _compactBeforeNextTurn(turn, context) {
++        const settings = this.settingsManager.getCompactionSettings();
++        const model = this.agent.state.model;
++        if (!settings.enabled || !model || !(model.contextWindow > 0) || !(model.maxTokens > 0))
++            return false;
++        if (!turn.toolResults || turn.toolResults.length === 0)
++            return false;
++        const latest = getLatestCompactionEntry(this.sessionManager.getBranch());
++        if (latest && new Date(latest.timestamp).getTime() >= (turn.message?.timestamp ?? 0))
++            return false;
++        const wanted = Math.max(model.maxTokens, settings.reserveTokens);
++        // Compaction keeps keepRecentTokens: where that is most of what the window leaves a prompt, compacting would not
++        // make room and would repeat every turn, so leave such a window to Pi's own checks.
++        if (settings.keepRecentTokens * 2 > model.contextWindow - wanted - 4096)
++            return false;
++        const llmContext = {
++            systemPrompt: this._systemPromptOverride ?? this._baseSystemPrompt,
++            messages: await this.agent.convertToLlm(this.agent.state.messages),
++            tools: this.agent.state.tools,
++        };
++        if (clampMaxTokensToContext(model, llmContext, wanted) >= wanted)
++            return false;
++        await this._runAutoCompaction("threshold", false);
++        const after = getLatestCompactionEntry(this.sessionManager.getBranch());
++        return after !== null && after !== latest;
++    }
+     // =========================================================================
+     // Event Subscription
+     // =========================================================================

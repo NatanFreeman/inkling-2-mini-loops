@@ -1,0 +1,964 @@
+diff --git a/vllm/entrypoints/cli/inkling_serve.py b/vllm/entrypoints/cli/inkling_serve.py
+--- a/vllm/entrypoints/cli/inkling_serve.py
++++ b/vllm/entrypoints/cli/inkling_serve.py
+@@ -309,6 +309,8 @@ def settle(argv: list[str]) -> list[str]:
+     check_gpu_free(gpu, plan)
+     check_container(plan)
+     tier = tier_gib(plan)
++    # The statistics say the plan (D20).
++    os.environ["INKLING_PLAN"] = plan.name
+     say(f"plan {plan.name} on {gpu['name']} (driver {gpu['driver']}): {CONTEXT} tokens, {plan.max_num_seqs} "
+         f"sequences, {plan.max_num_batched_tokens}-token steps, {plan.gpu_memory_utilization:.0%} of the GPU, "
+         f"CPU tier {tier} GiB; listening on {host}:{port} over TLS")
+diff --git a/vllm/entrypoints/serve/instrumentator/basic.py b/vllm/entrypoints/serve/instrumentator/basic.py
+--- a/vllm/entrypoints/serve/instrumentator/basic.py
++++ b/vllm/entrypoints/serve/instrumentator/basic.py
+@@ -28,26 +28,14 @@ def engine_client(request: Request) -> EngineClient:
+ 
+ 
+ @router.get("/load")
+-async def get_server_load_metrics(request: Request):
+-    # This endpoint returns the current server load metrics.
+-    # It tracks requests utilizing the GPU from the following routes:
+-    # - /v1/responses
+-    # - /v1/responses/{response_id}
+-    # - /v1/responses/{response_id}/cancel
+-    # - /v1/messages
+-    # - /v1/chat/completions
+-    # - /v1/completions
+-    # - /v1/audio/transcriptions
+-    # - /v1/audio/translations
+-    # - /v1/embeddings
+-    # - /pooling
+-    # - /classify
+-    # - /score
+-    # - /v1/score
+-    # - /rerank
+-    # - /v1/rerank
+-    # - /v2/rerank
+-    return JSONResponse(content={"server_load": request.app.state.server_load_metrics})
++@router.get("/load_balancer/stats")
++@router.get("/v1/load_balancer/stats")
++async def get_load_balancer_stats(request: Request):
++    """The load-balancer statistics (D20): one document at each of the three paths. `/load` is upstream's server-load
++    count no more: EDK's load balancer reads this document there too (the reference's patch 56)."""
++    from vllm.entrypoints.serve.instrumentator.load_balancer_stats import handle
++
++    return await handle(request)
+ 
+ 
+ @router.get("/version")
+diff --git a/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py b/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/entrypoints/serve/instrumentator/load_balancer_stats.py
+@@ -0,0 +1,198 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The load-balancer statistics (D20): `GET /v1/load_balancer/stats`, `/load_balancer/stats` and `/load`.
++
++One document per read, in the form of the reference's statistics (`serve/load-balancer-stats-{6,7,8}.schema.json`,
++read by EDK's load balancer): the engine's part, read between two of its steps (`vllm.v1.core.sched.
++load_balancer_stats`), the server's identity and form, and the readings the sampler took last. A request names the
++schema it reads, `?schema_version=6|7|8`, once, or none for 6; anything else is a 400 made before the engine is read.
++An engine that has not answered in ENGINE_WAIT_SECONDS, or readings not taken yet, is a 503 with `Retry-After`.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import time
++from typing import Any
++
++from fastapi import Request
++from fastapi.responses import JSONResponse, Response
++
++from vllm.version import __version__ as VLLM_VERSION
++
++SERVED_SCHEMAS = (6, 7, 8)
++DEFAULT_SCHEMA_VERSION = 6
++ENGINE_WAIT_SECONDS = 10
++RETRY_AFTER_SECONDS = 2
++# The routes a load balancer sends a body to, and the request model of each: their keys, any value, and every other
++# key ignored (vLLM's request models accept and drop a key they do not define).
++BODY_ROUTES = (
++    ("/detokenize", "vllm.entrypoints.serve.tokenize.protocol", "DetokenizeRequest"),
++    ("/tokenize", "vllm.entrypoints.serve.tokenize.protocol", "TokenizeChatRequest|TokenizeCompletionRequest"),
++    ("/v1/chat/completions", "vllm.entrypoints.openai.chat_completion.protocol", "ChatCompletionRequest"),
++    ("/v1/completions", "vllm.entrypoints.openai.completion.protocol", "CompletionRequest"),
++    ("/v1/messages", "vllm.entrypoints.anthropic.protocol", "AnthropicMessagesRequest"),
++    ("/v1/messages/count_tokens", "vllm.entrypoints.anthropic.protocol", "AnthropicCountTokensRequest"),
++    ("/v1/responses", "vllm.entrypoints.openai.responses.protocol", "ResponsesRequest"),
++)
++
++_sampler = None
++_served: list[dict[str, Any]] | None = None
++_inflight: asyncio.Future | None = None
++
++
++def start_sampler(app) -> None:
++    """Start the readings' sampler (one per API process), its serving totals from the engine's statistics."""
++    global _sampler
++    if _sampler is not None:
++        return
++    from vllm.entrypoints.serve.instrumentator.server_readings import Sampler
++
++    _sampler = Sampler(lambda: _serving_totals(app))
++
++
++def _serving_totals(app) -> dict[str, Any]:
++    """Serving totals from vLLM's own Prometheus registry, as the server's /metrics says them."""
++    from prometheus_client import REGISTRY
++
++    names = {
++        "requests_running": "vllm:num_requests_running",
++        "requests_waiting": "vllm:num_requests_waiting",
++        "kv_cache_usage_fraction": "vllm:kv_cache_usage_perc",
++        "prompt_tokens_total": "vllm:prompt_tokens_total",
++        "prompt_tokens_cached_total": "vllm:prompt_tokens_cached_total",
++        "generation_tokens_total": "vllm:generation_tokens_total",
++        "requests_finished_total": "vllm:request_success_total",
++        "preemptions_total": "vllm:num_preemptions_total",
++    }
++    found: dict[str, float] = {}
++    for metric in REGISTRY.collect():
++        for sample in metric.samples:
++            for key, name in names.items():
++                if sample.name == name:
++                    found[key] = found.get(key, 0.0) + float(sample.value)
++    out: dict[str, Any] = {"unreadable": {}}
++    for key in names:
++        out[key] = found.get(key)
++        if out[key] is None:
++            out["unreadable"][key] = "not in vLLM's metrics"
++    for key in ("prompt_tokens_per_second", "generation_tokens_per_second"):
++        out[key] = None
++        out["unreadable"][key] = "not sampled"
++    return out
++
++
++def _model_keys(module: str, names: str) -> dict[str, None]:
++    import importlib
++
++    mod = importlib.import_module(module)
++    keys: set[str] = set()
++    for name in names.split("|"):
++        cls = getattr(mod, name)
++        for field_name, info in cls.model_fields.items():
++            keys.add(info.alias or field_name)
++    return {k: None for k in sorted(keys, key=lambda s: s.encode())}
++
++
++def served_form() -> list[dict[str, Any]]:
++    global _served
++    if _served is None:
++        _served = [{"route": route, "fields": _model_keys(module, names), "others": "ignored"}
++                   for route, module, names in sorted(BODY_ROUTES)]
++    return _served
++
++
++def _server_block(app) -> dict[str, Any]:
++    state = app.state
++    vllm_config = state.engine_client.vllm_config
++    mc, cc = vllm_config.model_config, vllm_config.cache_config
++    bundle = os.environ.get("INKLING_BUILD") or None
++    plan = os.environ.get("INKLING_PLAN") or None
++    tier = float(cc.kv_offloading_size or 0)
++    limits = mc.multimodal_config.limit_per_prompt if mc.multimodal_config else {}
++    images = limits.get("image", 0)
++    images = getattr(images, "count", images)
++    block = {
++        "bundle": bundle,
++        "vllm_version": VLLM_VERSION,
++        "plan": plan,
++        "model": mc.served_model_name if isinstance(mc.served_model_name, str) else mc.served_model_name[0],
++        "max_model_len": int(mc.max_model_len),
++        "dtype": str(mc.dtype).removeprefix("torch."),
++        "quantization": mc.quantization,
++        "kv_cache_dtype": str(cc.cache_dtype),
++        "gpu_memory_utilization": float(cc.gpu_memory_utilization),
++        "prefix_caching": bool(cc.enable_prefix_caching),
++        "kv_offloading_gib": tier,
++        "max_images_per_request": int(images or 0),
++        "unreadable": {},
++        "served": served_form(),
++    }
++    for key in ("bundle", "plan"):
++        if block[key] is None:
++            block["unreadable"][key] = "not this image's server"
++    return block
++
++
++def requested_schema(request: Request) -> int | Response:
++    values = request.query_params.getlist("schema_version")
++    if not values:
++        return DEFAULT_SCHEMA_VERSION
++    v = values[0]
++    if len(values) == 1 and v.isascii() and v.isdigit() and len(v) <= 9 and str(int(v)) == v \
++            and int(v) in SERVED_SCHEMAS:
++        return int(v)
++    return JSONResponse(status_code=400, content={"error": {
++        "message": f"this server serves the statistics' schemas {', '.join(map(str, SERVED_SCHEMAS))}: ask for one "
++                   f"of them with ?schema_version=<number>, once, or for none ({DEFAULT_SCHEMA_VERSION})",
++        "type": "BadRequestError", "param": "schema_version", "code": 400}})
++
++
++def _unavailable(message: str) -> Response:
++    return JSONResponse(status_code=503, headers={"Retry-After": str(RETRY_AFTER_SECONDS)}, content={"error": {
++        "message": message, "type": "ServiceUnavailable", "param": None, "code": 503}})
++
++
++async def _engine_part(client) -> dict[str, Any]:
++    """One utility call in flight however many read: a caller that goes cancels nothing for the others."""
++    global _inflight
++    if _inflight is None or _inflight.done():
++        _inflight = asyncio.ensure_future(client.engine_core.call_utility_async("get_load_balancer_stats"))
++    return await asyncio.wait_for(asyncio.shield(_inflight), ENGINE_WAIT_SECONDS)
++
++
++def project(part: dict[str, Any], readings: dict[str, Any], version: int, server: dict[str, Any]) -> dict[str, Any]:
++    from vllm.entrypoints.serve.instrumentator.server_readings import readings_v2
++
++    doc = json.loads(json.dumps(part))
++    doc["schema_version"] = version
++    doc["server"] = server
++    telemetry = readings if version >= 7 else readings_v2(readings)
++    doc["telemetry"] = {"age_seconds": max(0.0, time.time() - telemetry["sample"]["taken_at"]), **telemetry}
++    if version < 7:
++        del doc["tokens"]["long_prefill_token_threshold"]
++    if version >= 8:
++        for entry in doc["scopes"]["directory"].values():
++            entry["cpu_resumable_tokens"] = 0
++    return doc
++
++
++async def handle(request: Request) -> Response:
++    version = requested_schema(request)
++    if isinstance(version, Response):
++        return version
++    client = request.app.state.engine_client
++    try:
++        part = await _engine_part(client)
++    except asyncio.TimeoutError:
++        return _unavailable(f"The engine has not answered the statistics' read in {ENGINE_WAIT_SECONDS} seconds: "
++                            f"ask again in {RETRY_AFTER_SECONDS} seconds.")
++    readings = _sampler.latest() if _sampler is not None else None
++    if readings is None:
++        start_sampler(request.app)
++        return _unavailable(f"The server's first readings are not taken yet: ask again in {RETRY_AFTER_SECONDS} "
++                            "seconds.")
++    doc = project(part, readings, version, _server_block(request.app))
++    body = json.dumps(doc, separators=(",", ":"), allow_nan=False)
++    return Response(content=body, media_type="application/json")
+diff --git a/vllm/entrypoints/serve/instrumentator/server_readings.py b/vllm/entrypoints/serve/instrumentator/server_readings.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/entrypoints/serve/instrumentator/server_readings.py
+@@ -0,0 +1,345 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The server's readings (readings schema 3; the reference's patch 23 form): the GPU through NVML, the host as the
++container sees it, the server's processes and cgroup, and serving totals; taken every INTERVAL seconds by one
++sampler thread, so a reader never waits on a reading. Every figure is read or it is null and named in its object's
++`unreadable` with the reason, never guessed (D20).
++"""
++
++from __future__ import annotations
++
++import os
++import threading
++import time
++from typing import Any
++
++INTERVAL = 2.0
++STORAGE = (("model", "/model"), ("cache", "/cache"), ("shm", "/dev/shm"))
++
++
++def _read(obj: dict[str, Any], key: str, fn, unreadable: dict[str, str]) -> None:
++    try:
++        obj[key] = fn()
++    except Exception as error:  # noqa: BLE001 - a reading that fails is named, never raised
++        obj[key] = None
++        unreadable[key] = type(error).__name__
++    else:
++        if obj[key] is None:
++            unreadable[key] = "not reported"
++
++
++def _meminfo() -> dict[str, int]:
++    out = {}
++    with open("/proc/meminfo") as f:
++        for line in f:
++            name, _, rest = line.partition(":")
++            parts = rest.split()
++            if parts:
++                out[name] = int(parts[0]) * (1024 if len(parts) > 1 and parts[1] == "kB" else 1)
++    return out
++
++
++def _host_memory() -> dict[str, Any]:
++    info = _meminfo()
++    total, available = info["MemTotal"], info["MemAvailable"]
++    return {
++        "total_bytes": total, "available_bytes": available, "used_bytes": max(0, total - available),
++        "free_bytes": info["MemFree"], "cached_bytes": info.get("Cached", 0), "shmem_bytes": info.get("Shmem", 0),
++        "swap_total_bytes": info.get("SwapTotal", 0), "swap_free_bytes": info.get("SwapFree", 0), "unreadable": {},
++    }
++
++
++def _host_cpu() -> dict[str, Any]:
++    load = os.getloadavg()
++    return {"count": os.cpu_count(), "usable": len(os.sched_getaffinity(0)), "load_1m": load[0],
++            "load_5m": load[1], "load_15m": load[2], "unreadable": {}}
++
++
++def _storage() -> list[dict[str, Any]]:
++    out = []
++    for role, path in STORAGE:
++        entry: dict[str, Any] = {"role": role, "path": path, "unreadable": {}}
++        try:
++            st = os.statvfs(path)
++            total, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
++            entry.update(total_bytes=total, free_bytes=free, used_bytes=total - st.f_bfree * st.f_frsize)
++        except OSError as error:
++            for key in ("total_bytes", "free_bytes", "used_bytes"):
++                entry[key] = None
++                entry["unreadable"][key] = type(error).__name__
++        out.append(entry)
++    return out
++
++
++def _net_totals() -> tuple[int, int, int]:
++    rx = tx = devices = 0
++    with open("/proc/net/dev") as f:
++        for line in f.readlines()[2:]:
++            name, _, rest = line.partition(":")
++            if name.strip() == "lo":
++                continue
++            fields = rest.split()
++            rx += int(fields[0])
++            tx += int(fields[8])
++            devices += 1
++    return rx, tx, devices
++
++
++def _cgroup() -> dict[str, Any]:
++    root = "/sys/fs/cgroup"
++    out: dict[str, Any] = {"cgroup_version": 2 if os.path.exists(f"{root}/cgroup.controllers") else 1,
++                           "unreadable": {}}
++    un = out["unreadable"]
++
++    def raw(name):
++        with open(f"{root}/{name}") as f:
++            return f.read().strip()
++
++    def limit():
++        value = raw("memory.max")
++        return None if value == "max" else int(value)
++
++    stat = {}
++    try:
++        for line in raw("memory.stat").splitlines():
++            k, v = line.split()
++            stat[k] = int(v)
++    except OSError:
++        pass
++    _read(out, "memory_limit_bytes", limit, un)
++    _read(out, "memory_used_bytes", lambda: int(raw("memory.current")), un)
++    _read(out, "memory_peak_bytes", lambda: int(raw("memory.peak")), un)
++    _read(out, "memory_anon_bytes", lambda: stat["anon"], un)
++    _read(out, "memory_file_bytes", lambda: stat["file"], un)
++    _read(out, "memory_shmem_bytes", lambda: stat["shmem"], un)
++
++    def cpu_limit():
++        quota, period = raw("cpu.max").split()
++        return None if quota == "max" else int(quota) / int(period)
++
++    _read(out, "cpu_limit_cores", cpu_limit, un)
++    out["cpu_cores_used"] = None
++    un["cpu_cores_used"] = "not sampled"
++    return out
++
++
++def _processes() -> list[dict[str, Any]]:
++    pids = [os.getpid()]
++    try:
++        with open(f"/proc/{os.getpid()}/task/{os.getpid()}/children") as f:
++            pids += [int(p) for p in f.read().split()]
++    except OSError:
++        pass
++    out = []
++    for pid in pids:
++        entry: dict[str, Any] = {"pid": pid, "unreadable": {}}
++        try:
++            status = {}
++            with open(f"/proc/{pid}/status") as f:
++                for line in f:
++                    k, _, v = line.partition(":")
++                    status[k] = v.strip()
++            kb = lambda key: int(status[key].split()[0]) * 1024  # noqa: E731
++            entry.update(name=status.get("Name"), rss_bytes=kb("VmRSS"), rss_anon_bytes=kb("RssAnon"),
++                         rss_file_bytes=kb("RssFile"), rss_shmem_bytes=kb("RssShmem"))
++        except (OSError, KeyError, ValueError) as error:
++            for key in ("name", "rss_bytes", "rss_anon_bytes", "rss_file_bytes", "rss_shmem_bytes"):
++                entry[key] = None
++                entry["unreadable"][key] = type(error).__name__
++        out.append(entry)
++    return out
++
++
++GPU_FIELDS = (
++    "index", "minor_number", "name", "uuid", "pci_bus_id", "persistence_mode", "compute_mode", "mig_mode",
++    "performance_state", "utilization_gpu_percent", "utilization_memory_percent", "memory_total_bytes",
++    "memory_reserved_bytes", "memory_used_bytes", "memory_free_bytes", "temperature_c", "memory_temperature_c",
++    "temperature_slowdown_c", "temperature_shutdown_c", "temperature_max_operating_c",
++    "memory_temperature_max_operating_c", "power_draw_watts", "power_limit_watts", "fan_speed_percent",
++    "clock_graphics_mhz", "clock_sm_mhz", "clock_memory_mhz", "clock_graphics_max_mhz", "clock_sm_max_mhz",
++    "clock_memory_max_mhz",
++)
++
++
++def _gpus() -> dict[str, Any]:
++    out: dict[str, Any] = {"visible_devices": os.environ.get("NVIDIA_VISIBLE_DEVICES"), "unreadable": {}}
++    if out["visible_devices"] is None:
++        out["unreadable"]["visible_devices"] = "not set"
++    try:
++        from vllm.third_party import pynvml as nv
++        nv.nvmlInit()
++    except Exception as error:  # noqa: BLE001
++        for key in ("driver_version", "cuda_driver_version", "nvml_version", "count", "devices"):
++            out[key] = None
++            out["unreadable"][key] = type(error).__name__
++        return out
++    un = out["unreadable"]
++    _read(out, "driver_version", lambda: _s(nv.nvmlSystemGetDriverVersion()), un)
++    _read(out, "cuda_driver_version", lambda: _cuda(nv.nvmlSystemGetCudaDriverVersion_v2()), un)
++    _read(out, "nvml_version", lambda: _s(nv.nvmlSystemGetNVMLVersion()), un)
++    devices = []
++    count = nv.nvmlDeviceGetCount()
++    out["count"] = count
++    for i in range(count):
++        h = nv.nvmlDeviceGetHandleByIndex(i)
++        d: dict[str, Any] = {"unreadable": {}}
++        u = d["unreadable"]
++        mem = None
++        try:
++            mem = nv.nvmlDeviceGetMemoryInfo(h, version=nv.nvmlMemory_v2)
++        except Exception:  # noqa: BLE001
++            mem = None
++        readers = {
++            "index": lambda: nv.nvmlDeviceGetIndex(h),
++            "minor_number": lambda: nv.nvmlDeviceGetMinorNumber(h),
++            "name": lambda: _s(nv.nvmlDeviceGetName(h)),
++            "uuid": lambda: _s(nv.nvmlDeviceGetUUID(h)),
++            "pci_bus_id": lambda: _s(nv.nvmlDeviceGetPciInfo(h).busId),
++            "persistence_mode": lambda: bool(nv.nvmlDeviceGetPersistenceMode(h)),
++            "compute_mode": lambda: str(nv.nvmlDeviceGetComputeMode(h)),
++            "mig_mode": lambda: bool(nv.nvmlDeviceGetMigMode(h)[0]),
++            "performance_state": lambda: f"P{nv.nvmlDeviceGetPerformanceState(h)}",
++            "utilization_gpu_percent": lambda: nv.nvmlDeviceGetUtilizationRates(h).gpu,
++            "utilization_memory_percent": lambda: nv.nvmlDeviceGetUtilizationRates(h).memory,
++            "memory_total_bytes": lambda: mem.total,
++            "memory_reserved_bytes": lambda: mem.reserved,
++            "memory_used_bytes": lambda: mem.used,
++            "memory_free_bytes": lambda: mem.free,
++            "temperature_c": lambda: nv.nvmlDeviceGetTemperature(h, nv.NVML_TEMPERATURE_GPU),
++            "memory_temperature_c": lambda: None,
++            "temperature_slowdown_c": lambda: nv.nvmlDeviceGetTemperatureThreshold(
++                h, nv.NVML_TEMPERATURE_THRESHOLD_SLOWDOWN),
++            "temperature_shutdown_c": lambda: nv.nvmlDeviceGetTemperatureThreshold(
++                h, nv.NVML_TEMPERATURE_THRESHOLD_SHUTDOWN),
++            "temperature_max_operating_c": lambda: nv.nvmlDeviceGetTemperatureThreshold(
++                h, nv.NVML_TEMPERATURE_THRESHOLD_GPU_MAX),
++            "memory_temperature_max_operating_c": lambda: nv.nvmlDeviceGetTemperatureThreshold(
++                h, nv.NVML_TEMPERATURE_THRESHOLD_MEM_MAX),
++            "power_draw_watts": lambda: nv.nvmlDeviceGetPowerUsage(h) / 1000.0,
++            "power_limit_watts": lambda: nv.nvmlDeviceGetEnforcedPowerLimit(h) / 1000.0,
++            "fan_speed_percent": lambda: nv.nvmlDeviceGetFanSpeed(h),
++            "clock_graphics_mhz": lambda: nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_GRAPHICS),
++            "clock_sm_mhz": lambda: nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_SM),
++            "clock_memory_mhz": lambda: nv.nvmlDeviceGetClockInfo(h, nv.NVML_CLOCK_MEM),
++            "clock_graphics_max_mhz": lambda: nv.nvmlDeviceGetMaxClockInfo(h, nv.NVML_CLOCK_GRAPHICS),
++            "clock_sm_max_mhz": lambda: nv.nvmlDeviceGetMaxClockInfo(h, nv.NVML_CLOCK_SM),
++            "clock_memory_max_mhz": lambda: nv.nvmlDeviceGetMaxClockInfo(h, nv.NVML_CLOCK_MEM),
++        }
++        for key in GPU_FIELDS:
++            _read(d, key, readers[key], u)
++        try:
++            d["clock_event_reasons"] = _reasons(nv, nv.nvmlDeviceGetCurrentClocksEventReasons(h))
++        except Exception:  # noqa: BLE001
++            d["clock_event_reasons"] = []
++        _read(d, "ecc_errors_uncorrected_volatile",
++              lambda: nv.nvmlDeviceGetTotalEccErrors(h, nv.NVML_MEMORY_ERROR_TYPE_UNCORRECTED, nv.NVML_VOLATILE_ECC),
++              u)
++        procs = []
++        try:
++            for p in nv.nvmlDeviceGetComputeRunningProcesses(h):
++                procs.append({"pid": p.pid, "used_memory_bytes": p.usedGpuMemory, "unreadable": {}})
++                if p.usedGpuMemory is None:
++                    procs[-1]["unreadable"]["used_memory_bytes"] = "not reported"
++        except Exception:  # noqa: BLE001
++            procs = []
++        d["processes"] = procs
++        devices.append(d)
++    out["devices"] = devices
++    return out
++
++
++def _s(value) -> str:
++    return value.decode() if isinstance(value, bytes) else str(value)
++
++
++def _cuda(v: int) -> str:
++    return f"{v // 1000}.{(v % 1000) // 10}"
++
++
++def _reasons(nv, mask: int) -> list[str]:
++    names = []
++    for name in dir(nv):
++        if name.startswith("nvmlClocksEventReason") and name not in ("nvmlClocksEventReasonAll",
++                                                                     "nvmlClocksEventReasonNone"):
++            bit = getattr(nv, name)
++            if isinstance(bit, int) and bit and mask & bit:
++                names.append(name.removeprefix("nvmlClocksEventReason"))
++    return sorted(names)
++
++
++class Sampler:
++    """One thread taking the readings every INTERVAL seconds; `latest()` is the last sample, never waited on."""
++
++    def __init__(self, serving_reader) -> None:
++        self._serving_reader = serving_reader
++        self._latest: dict[str, Any] | None = None
++        self._seq = 0
++        self._net: tuple[float, int, int] | None = None
++        self._started = time.time()
++        self._lock = threading.Lock()
++        threading.Thread(target=self._run, name="server-readings", daemon=True).start()
++
++    def latest(self) -> dict[str, Any] | None:
++        with self._lock:
++            return self._latest
++
++    def _run(self) -> None:
++        while True:
++            start = time.time()
++            try:
++                sample = self._take(start)
++                with self._lock:
++                    self._latest = sample
++            except Exception:  # noqa: BLE001 - the next tick tries again; nothing of a request is in a reading
++                pass
++            time.sleep(max(0.1, INTERVAL - (time.time() - start)))
++
++    def _take(self, start: float) -> dict[str, Any]:
++        host: dict[str, Any] = {"unreadable": {}}
++        un = host["unreadable"]
++
++        def uptime():
++            with open("/proc/uptime") as f:
++                return float(f.read().split()[0])
++
++        _read(host, "uptime_seconds", uptime, un)
++        _read(host, "memory", _host_memory, un)
++        _read(host, "cpu", _host_cpu, un)
++        host["temperatures"] = {"chips": None, "unreadable": {"chips": "the container is not shown the host's sensors"}}
++        host["storage"] = _storage()
++        try:
++            rx, tx, devices = _net_totals()
++            if self._net is None:
++                net = {"rx_bytes_per_second": None, "tx_bytes_per_second": None, "devices": devices,
++                       "scope": "container", "unreadable": {"rx_bytes_per_second": "first sample",
++                                                            "tx_bytes_per_second": "first sample"}}
++            else:
++                t0, rx0, tx0 = self._net
++                dt = max(1e-6, start - t0)
++                net = {"rx_bytes_per_second": max(0.0, (rx - rx0) / dt), "tx_bytes_per_second": max(0.0, (tx - tx0) / dt),
++                       "devices": devices, "scope": "container", "unreadable": {}}
++            self._net = (start, rx, tx)
++            host["network"] = net
++        except (OSError, ValueError, IndexError) as error:
++            host["network"] = None
++            un["network"] = type(error).__name__
++        server: dict[str, Any] = {"pid": os.getpid(), "started_at": self._started, "unreadable": {}}
++        _read(server, "processes", _processes, server["unreadable"])
++        _read(server, "container", _cgroup, server["unreadable"])
++        serving = self._serving_reader()
++        self._seq += 1
++        return {
++            "schema_version": 3,
++            "sample": {"seq": self._seq, "taken_at": start, "took_seconds": time.time() - start,
++                       "interval_seconds": INTERVAL},
++            "gpus": _gpus(),
++            "host": host,
++            "server": server,
++            "serving": serving,
++        }
++
++
++def readings_v2(readings: dict[str, Any]) -> dict[str, Any]:
++    """Readings schema 2 (the statistics' schema 6): schema 3 without the host's network."""
++    host = {k: v for k, v in readings["host"].items() if k != "network"}
++    host["unreadable"] = {k: v for k, v in host["unreadable"].items() if k != "network"}
++    return {**readings, "schema_version": 2, "host": host}
+diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -783,6 +783,8 @@ class BlockPool:
+             return False
+ 
+         self._emit_block_removed_events(evicted_hashes)
++        # Counted for the load-balancer statistics (D20).
++        self.evicted_blocks_total = getattr(self, "evicted_blocks_total", 0) + 1
+         return True
+ 
+     def touch(self, blocks: Sequence[KVCacheBlock]) -> None:
+diff --git a/vllm/v1/core/sched/load_balancer_stats.py b/vllm/v1/core/sched/load_balancer_stats.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/v1/core/sched/load_balancer_stats.py
+@@ -0,0 +1,291 @@
++# SPDX-License-Identifier: Apache-2.0
++"""The engine's part of the load-balancer statistics (D20): facts the scheduler holds, read when asked.
++
++Built through the engine's utility queue, between two steps, so every number describes one moment; nothing is built
++when nobody asks. The form is the reference's (BigBIueWhale/meta_muse_agent_setup, `serve/load-balancer-stats-7`
++schema, patch 19 and after); the numbers are vLLM 0.34.0's own structures, counted exactly:
++
++- requests and tokens: the running list and the waiting queue, request by request (at most `max_num_seqs` running
++  and `max_num_queued_reqs` waiting: a bounded walk, not a scan of the cache);
++- the GPU cache: every usable block of the pool in one of four states (in use, retained for a line of work, other
++  cached, empty), the cached ones read from the pool's own index of hashed blocks;
++- the geometry that turns a length into blocks, in the reader's own formula (`blocks_of`: one block per
++  `block_size_tokens` tokens for each full-attention group, at most `cap` for each sliding-window group), taken from
++  the KV cache groups the engine built: for Inkling-2-Mini the full-attention groups' 64-token blocks, and for each
++  sliding-window group (the 1,024-token attention windows and the 4-token conv states) the most blocks a line holds
++  once it is longer than its window;
++- the lines of work: each in-flight request's line (its `session_id`, already the SHA-256 of its cache_salt and
++  kv_scope: D19), never a caller's ID.
++
++Retention of a finished line's blocks (the reference's patch 06) is not in this server yet: no block is "retained",
++no line is "retained_gpu", and the counts say so rather than estimate.
++"""
++
++from __future__ import annotations
++
++import time
++from typing import TYPE_CHECKING, Any
++
++from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
++from vllm.v1.request import RequestStatus
++
++if TYPE_CHECKING:
++    from vllm.v1.core.sched.scheduler import Scheduler
++
++ENGINE_SCHEMA_VERSION = 7
++DIRECTORY_LIMIT = 512
++STATES = ("running", "waiting", "retained_gpu", "retained_cpu")
++KINDS = ("agent", "subagent", "fork", "oneshot", "unstated")
++# The context lengths a load balancer asks about, in tokens, ending at the window.
++LENGTHS = (1024, 2048, 4096, 8192, 16384, 32768, 65536)
++
++
++def _cdiv(a: int, b: int) -> int:
++    return -(-a // b)
++
++
++class Geometry:
++    """The reader's arithmetic from tokens to pool blocks, from the engine's KV cache groups."""
++
++    def __init__(self, scheduler: Scheduler) -> None:
++        groups = scheduler.kv_cache_config.kv_cache_groups
++        managers = scheduler.kv_cache_manager.coordinator.single_type_managers
++        full_sizes: set[int] = set()
++        self.full_groups = 0
++        windows: list[tuple[int, int]] = []
++        for group, manager in zip(groups, managers):
++            spec = group.kv_cache_spec
++            if isinstance(spec, SlidingWindowSpec):
++                windows.append((int(spec.sliding_window), int(manager.block_size)))
++            elif isinstance(spec, FullAttentionSpec):
++                self.full_groups += 1
++                full_sizes.add(int(manager.block_size))
++            else:
++                raise RuntimeError(f"a KV cache group the statistics cannot count: {type(spec).__name__}")
++        if len(full_sizes) != 1:
++            raise RuntimeError(f"full-attention groups of several block sizes: {sorted(full_sizes)}")
++        (self.block_size,) = full_sizes
++        # A sliding-window group holds at most the blocks of its window, whatever the line's length: the window's
++        # tokens before the current one, and the current block (and one more where the window starts inside a block).
++        self.caps = [_cdiv(max(1, window - 1), size) + 2 for window, size in windows]
++
++    def blocks_of(self, tokens: int) -> int:
++        if tokens <= 0:
++            return 0
++        n = _cdiv(tokens, self.block_size)
++        return self.full_groups * n + sum(min(n, cap) for cap in self.caps)
++
++
++def _request_tokens(request) -> dict[str, int]:
++    prompt = int(request.num_prompt_tokens)
++    output = int(request.num_output_tokens)
++    computed = int(request.num_computed_tokens)
++    return {
++        "prompt": prompt,
++        "output": output,
++        "computed": computed,
++        "prefill_remaining": max(0, prompt - computed),
++        "max_tokens_remaining": max(0, int(request.max_tokens) - output),
++    }
++
++
++def build(scheduler: Scheduler) -> dict[str, Any]:
++    now = time.time()
++    geometry = getattr(scheduler, "_lb_geometry", None)
++    if geometry is None:
++        geometry = scheduler._lb_geometry = Geometry(scheduler)
++
++    running = list(scheduler.running)
++    waiting = list(scheduler.waiting)
++    remote = [r for r in waiting if r.status == RequestStatus.WAITING_FOR_REMOTE_KVS]
++    run_tok = [_request_tokens(r) for r in running]
++    wait_tok = [_request_tokens(r) for r in waiting]
++    prefill_in_flight = sum(1 for t in run_tok if t["prefill_remaining"] > 0)
++    max_seqs = int(scheduler.max_num_running_reqs)
++    active = len(running) + int(scheduler.num_waiting_for_streaming_input)
++
++    pool = scheduler.kv_cache_manager.block_pool
++    usable = max(0, int(pool.num_gpu_blocks) - 1)  # the null block is never handed out
++    free = int(pool.get_num_free_blocks())
++    other_cached = sum(1 for block_id in pool.cached_block_hashes_by_block if pool.blocks[block_id].ref_cnt == 0)
++    blocks = {
++        "in_use": max(0, usable - free),
++        "retained": 0,
++        "other_cached": other_cached,
++        "empty": free - other_cached,
++    }
++    if min(blocks.values()) < 0 or sum(blocks.values()) != usable:
++        raise RuntimeError(f"GPU block counts disagree: {blocks} of {usable}")
++    watermark = int(getattr(scheduler.kv_cache_manager.coordinator, "watermark_blocks", 0) or 0)
++    allocatable = max(0, free - watermark)
++    max_model_len = int(scheduler.max_model_len)
++    per_seq = geometry.blocks_of(max_model_len)
++
++    # What the running requests may still take: each one's blocks at its whole allowance against what it holds now.
++    growth = 0
++    for request, t in zip(running, run_tok):
++        final = min(max_model_len, t["prompt"] + int(request.max_tokens))
++        growth += max(0, geometry.blocks_of(final) - geometry.blocks_of(t["prompt"] + t["output"]))
++    after = max(0, allocatable - growth)
++    empty_above = max(0, blocks["empty"] - watermark)
++    by_length = []
++    for length in sorted({L for L in LENGTHS if L < max_model_len} | {max_model_len}):
++        size = geometry.blocks_of(length)
++        by_length.append({
++            "tokens": length, "blocks": size, "gpu_total": usable // size, "gpu_empty": empty_above // size,
++            "gpu_free": allocatable // size, "gpu_free_after_growth": after // size, "cpu_total": 0, "cpu_empty": 0,
++        })
++
++    # The lines of work in flight, most recently arrived first.
++    lines: dict[str, dict[str, Any]] = {}
++    for state, requests, toks in (("running", running, run_tok), ("waiting", waiting, wait_tok)):
++        for request, t in zip(requests, toks):
++            line = request.session_id or f"request:{request.request_id}"
++            entry = lines.get(line)
++            if entry is None:
++                entry = lines[line] = {"state": state, "arrival": request.arrival_time, "running_requests": 0,
++                                       "waiting_requests": 0, "prompt_tokens": 0, "output_tokens": 0,
++                                       "computed_tokens": 0, "prefill_remaining_tokens": 0,
++                                       "max_tokens_remaining": 0, "seq_tokens": 0}
++            if state == "running":
++                entry["state"] = "running"
++            entry[f"{state}_requests"] += 1
++            entry["arrival"] = max(entry["arrival"], request.arrival_time)
++            entry["prompt_tokens"] += t["prompt"]
++            entry["output_tokens"] += t["output"]
++            entry["computed_tokens"] += t["computed"]
++            entry["prefill_remaining_tokens"] += t["prefill_remaining"]
++            entry["max_tokens_remaining"] += t["max_tokens_remaining"]
++            entry["seq_tokens"] = max(entry["seq_tokens"], t["prompt"] + t["output"])
++    order = sorted(lines, key=lambda k: lines[k]["arrival"], reverse=True)
++    counts = dict.fromkeys(STATES, 0)
++    unlisted = dict.fromkeys(STATES, 0)
++    kinds = {kind: dict.fromkeys(STATES, 0) for kind in KINDS}
++    directory: dict[str, dict[str, Any]] = {}
++    for rank, line in enumerate(order):
++        e = lines[line]
++        counts[e["state"]] += 1
++        if len(directory) >= DIRECTORY_LIMIT:
++            unlisted[e["state"]] += 1
++            continue
++        kinds["unstated"][e["state"]] += 1
++        seq_tokens = e["seq_tokens"]
++        directory[line if not line.startswith("request:") else _digest(line)] = {
++            "state": e["state"],
++            "kind": "unstated",
++            "parent": None,
++            "activity_seq": len(order) - rank,
++            "running_requests": e["running_requests"],
++            "waiting_requests": e["waiting_requests"],
++            "prompt_tokens": e["prompt_tokens"],
++            "output_tokens": e["output_tokens"],
++            "computed_tokens": e["computed_tokens"],
++            "prefill_remaining_tokens": e["prefill_remaining_tokens"],
++            "max_tokens_remaining": e["max_tokens_remaining"],
++            "gpu_retained_blocks": 0, "gpu_unique_blocks": 0, "gpu_shared_blocks": 0,
++            "gpu_retained_tokens": 0, "gpu_resumable_tokens": 0, "gpu_unique_tokens": 0, "gpu_shared_tokens": 0,
++            "cpu_retained_chunks": 0, "cpu_unique_chunks": 0, "cpu_shared_chunks": 0, "cpu_retained_tokens": 0,
++            "context_tokens_headroom_to_max_model_len": max(0, max_model_len - seq_tokens),
++            "additional_blocks_to_max_model_len": max(0, per_seq - geometry.blocks_of(seq_tokens)),
++        }
++
++    paused = scheduler._pause_state.name != "UNPAUSED"
++    queued_cap = scheduler.scheduler_config.max_num_queued_reqs
++    accepting = not paused and (queued_cap is None or len(running) + len(waiting) < queued_cap)
++    oldest = min((r.arrival_time for r in waiting), default=None)
++    threshold = int(scheduler.scheduler_config.long_prefill_token_threshold or 0)
++    return {
++        "schema_version": ENGINE_SCHEMA_VERSION,
++        "timestamp": now,
++        "instance_id": str(getattr(scheduler.vllm_config, "instance_id", "") or ""),
++        "paused": paused,
++        "pause_state": scheduler._pause_state.name,
++        "accepting_requests": accepting,
++        "state_seq": int(getattr(scheduler, "_lb_state_seq", 0)),
++        "requests": {
++            "running": len(running),
++            "waiting": len(waiting),
++            "waiting_for_remote_kv": len(remote),
++            "waiting_for_streaming_input": int(scheduler.num_waiting_for_streaming_input),
++            "prefill_in_flight": prefill_in_flight,
++            "decode_in_flight": len(running) - prefill_in_flight,
++            "max_num_seqs": max_seqs,
++            "free_seq_slots": max(0, max_seqs - active),
++            "preemptions_total": int(getattr(scheduler, "_lb_preemptions_total", 0)),
++            "oldest_waiting_arrival_time": oldest,
++            "prefill_capacity_bound": False,
++        },
++        "tokens": {
++            "running_prompt_tokens": sum(t["prompt"] for t in run_tok),
++            "running_output_tokens": sum(t["output"] for t in run_tok),
++            "running_computed_tokens": sum(t["computed"] for t in run_tok),
++            "running_prefill_remaining_tokens": sum(t["prefill_remaining"] for t in run_tok),
++            "running_max_tokens_remaining": sum(t["max_tokens_remaining"] for t in run_tok),
++            "waiting_prompt_tokens": sum(t["prompt"] for t in wait_tok),
++            "waiting_computed_tokens": sum(t["computed"] for t in wait_tok),
++            "waiting_prefill_remaining_tokens": sum(t["prefill_remaining"] for t in wait_tok),
++            "waiting_for_remote_kv_tokens": sum(int(r.num_prompt_tokens) for r in remote),
++            "max_waiting_prompt_tokens": max((t["prompt"] for t in wait_tok), default=0),
++            "max_num_batched_tokens": int(scheduler.max_num_scheduled_tokens),
++            "long_prefill_token_threshold": threshold,
++            "max_model_len": max_model_len,
++        },
++        "kv_cache": {
++            "gpu": {
++                "block_size_tokens": geometry.block_size,
++                "kv_cache_groups_total": geometry.full_groups + len(geometry.caps),
++                "full_attention_groups": geometry.full_groups,
++                "sliding_window_group_cap_blocks": list(geometry.caps),
++                "blocks_per_full_context_seq": per_seq,
++                "total_blocks": usable,
++                "blocks": blocks,
++                "watermark_blocks": watermark,
++                "allocatable_blocks_above_watermark": allocatable,
++                "max_new_seq_tokens_without_waiting": _max_tokens_in(geometry, allocatable, max_model_len),
++                "evicted_blocks_total": int(getattr(pool, "evicted_blocks_total", 0)),
++            },
++            "cpu": {"enabled": False},
++        },
++        "scopes": {
++            "counts": counts,
++            "gpu": {
++                "retained_scopes": 0, "retained_blocks": 0, "physical_retained_blocks": 0,
++                "unique_retained_blocks": 0, "shared_retained_blocks": 0, "active_retained_blocks": 0,
++                "free_retained_blocks": 0, "retained_tokens_total": 0, "physical_retained_tokens": 0,
++                "unique_retained_tokens": 0, "shared_retained_tokens": 0, "min_scope_tokens": 0,
++                "max_scope_tokens": 0, "avg_scope_tokens": 0.0, "demoted_blocks_total": 0,
++            },
++            "cpu": None,
++            "directory_limit": DIRECTORY_LIMIT,
++            "directory_truncated": sum(unlisted.values()) > 0,
++            "directory": directory,
++            "kinds": kinds,
++            "unlisted": unlisted,
++        },
++        "capacity": {
++            "gpu_full_context_seqs_total": usable // per_seq,
++            "gpu_full_context_seqs_allocatable": allocatable // per_seq,
++            "cpu_full_context_seqs_total": 0,
++            "running_growth_blocks": growth,
++            "by_length": by_length,
++        },
++        "sleeping": False,
++    }
++
++
++def _digest(text: str) -> str:
++    import hashlib
++
++    return hashlib.sha256(text.encode()).hexdigest()
++
++
++def _max_tokens_in(geometry: Geometry, blocks: int, cap: int) -> int:
++    """The longest line (in whole blocks of tokens, at most `cap`) whose blocks fit in `blocks`."""
++    lo, hi = 0, _cdiv(cap, geometry.block_size)
++    while lo < hi:
++        mid = (lo + hi + 1) // 2
++        if geometry.blocks_of(mid * geometry.block_size) <= blocks:
++            lo = mid
++        else:
++            hi = mid - 1
++    return min(cap, lo * geometry.block_size)
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -731,6 +731,7 @@ class Scheduler(SchedulerInterface):
+ 
+     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+         self.current_step += 1
++        self._lb_state_seq = getattr(self, "_lb_state_seq", 0) + 1  # the statistics' state sequence (D20)
+         # NOTE(woosuk) on the scheduling algorithm:
+         # There's no "decoding phase" nor "prefill phase" in the scheduler.
+         # Each request just has the num_computed_tokens and
+@@ -1885,6 +1886,7 @@ class Scheduler(SchedulerInterface):
+         assert request.status == RequestStatus.RUNNING, (
+             "Only running requests can be preempted"
+         )
++        self._lb_preemptions_total = getattr(self, "_lb_preemptions_total", 0) + 1  # D20
+         if self.aux_output_connector is not None:
+             self.aux_output_connector.request_finished(request)
+         self._free_request_blocks(request)
+@@ -3197,6 +3199,7 @@ class Scheduler(SchedulerInterface):
+ 
+     def add_request(self, request: Request) -> None:
+         self._idle_step = None
++        self._lb_state_seq = getattr(self, "_lb_state_seq", 0) + 1  # the statistics' state sequence (D20)
+         existing = self.requests.get(request.request_id)
+         if existing is not None:
+             update = StreamingUpdate.from_request(request)
+@@ -3249,6 +3252,7 @@ class Scheduler(SchedulerInterface):
+             already finished.
+ 
+         """
++        self._lb_state_seq = getattr(self, "_lb_state_seq", 0) + 1  # the statistics' state sequence (D20)
+         assert RequestStatus.is_finished(finished_status)
+         if isinstance(request_ids, str):
+             request_ids = (request_ids,)
+diff --git a/vllm/v1/engine/core.py b/vllm/v1/engine/core.py
+--- a/vllm/v1/engine/core.py
++++ b/vllm/v1/engine/core.py
+@@ -1236,6 +1236,14 @@ class EngineCore:
+         self._checkpoint_state = CheckpointState.FAILED
+         self._checkpoint_error = str(error)
+ 
++    def get_load_balancer_stats(self) -> dict:
++        """The engine's part of the load-balancer statistics, between two steps (D20)."""
++        from vllm.v1.core.sched.load_balancer_stats import build
++
++        stats = build(self.scheduler)
++        stats["sleeping"] = bool(self.is_sleeping())
++        return stats
++
+     def is_sleeping(self) -> bool:
+         """Check if engine is sleeping at any level."""
+         return self.is_scheduler_paused() or self.model_executor.is_sleeping

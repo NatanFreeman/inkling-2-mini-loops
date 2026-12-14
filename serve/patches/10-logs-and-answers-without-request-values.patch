@@ -1,0 +1,90 @@
+diff --git a/vllm/entrypoints/openai/chat_completion/batch_serving.py b/vllm/entrypoints/openai/chat_completion/batch_serving.py
+--- a/vllm/entrypoints/openai/chat_completion/batch_serving.py
++++ b/vllm/entrypoints/openai/chat_completion/batch_serving.py
+@@ -82,7 +82,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
+         """
+         error_check_ret = await self._check_model(request)
+         if error_check_ret is not None:
+-            logger.error("Error with model %s", error_check_ret)
++            # A client error, answered; never logged with its values (D23).
+             return error_check_ret
+ 
+         self._preflight()
+diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -283,7 +283,7 @@ class OpenAIServingChat(GenerateBaseServing):
+         """
+         error_check_ret = await self._check_model(request)
+         if error_check_ret is not None:
+-            logger.error("Error with model %s", error_check_ret)
++            # A client error, answered; never logged with its values (D23).
+             return error_check_ret
+ 
+         self._preflight(request.n or 1)
+diff --git a/vllm/entrypoints/openai/models/serving.py b/vllm/entrypoints/openai/models/serving.py
+--- a/vllm/entrypoints/openai/models/serving.py
++++ b/vllm/entrypoints/openai/models/serving.py
+@@ -55,7 +55,7 @@ class OpenAIModelRegistry:
+         if not model_name or self.is_base_model(model_name):
+             return None
+         return create_error_response(
+-            message=f"The model `{model_name}` does not exist.",
++            message="The model the request names is not served here.",
+             err_type="NotFoundError",
+             status_code=HTTPStatus.NOT_FOUND,
+             param="model",
+diff --git a/vllm/entrypoints/openai/responses/serving.py b/vllm/entrypoints/openai/responses/serving.py
+--- a/vllm/entrypoints/openai/responses/serving.py
++++ b/vllm/entrypoints/openai/responses/serving.py
+@@ -332,7 +332,7 @@ class OpenAIServingResponses(GenerateBaseServing):
+     ):
+         error_check_ret = await self._check_model(request)
+         if error_check_ret is not None:
+-            logger.error("Error with model %s", error_check_ret)
++            # A client error, answered; never logged with its values (D23).
+             return error_check_ret
+         maybe_validation_error = self._validate_create_responses_input(request)
+         if maybe_validation_error is not None:
+diff --git a/vllm/entrypoints/scale_out/render/serving.py b/vllm/entrypoints/scale_out/render/serving.py
+--- a/vllm/entrypoints/scale_out/render/serving.py
++++ b/vllm/entrypoints/scale_out/render/serving.py
+@@ -138,7 +138,7 @@ class ServingRender(BaseServing):
+         """
+         error_check_ret = await self._check_model(request)
+         if error_check_ret is not None:
+-            logger.error("Error with model %s", error_check_ret)
++            # A client error, answered; never logged with its values (D23).
+             return error_check_ret
+ 
+         if request.use_beam_search:
+diff --git a/vllm/entrypoints/scale_out/token_in_token_out/serving.py b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
+--- a/vllm/entrypoints/scale_out/token_in_token_out/serving.py
++++ b/vllm/entrypoints/scale_out/token_in_token_out/serving.py
+@@ -315,7 +315,7 @@ class ServingTokens(GenerateBaseServing):
+     ):
+         error_check_ret = await self._check_model(request)
+         if error_check_ret is not None:
+-            logger.error("Error with model %s", error_check_ret)
++            # A client error, answered; never logged with its values (D23).
+             return error_check_ret
+ 
+         self._preflight()
+diff --git a/vllm/entrypoints/serve/engine/serving.py b/vllm/entrypoints/serve/engine/serving.py
+--- a/vllm/entrypoints/serve/engine/serving.py
++++ b/vllm/entrypoints/serve/engine/serving.py
+@@ -78,7 +78,7 @@ class BaseServing:
+         served_names = ", ".join(model.name for model in self.models.base_model_paths)
+         return error_response or self.create_error_response(
+             message=(
+-                f"The model `{model_name}` does not exist. "
++                "The model the request names is not served here. "
+                 f"Valid aliases: {served_names}."
+             ),
+             err_type="NotFoundError",
+@@ -217,4 +217,4 @@ class BaseServing:
+             return None
+ 
+         # if _check_model has been called earlier, this will be unreachable
+-        raise VLLMNotFoundError(f"The model `{request.model}` does not exist.")
++        raise VLLMNotFoundError("The model the request names is not served here (D23: the name is not repeated).")

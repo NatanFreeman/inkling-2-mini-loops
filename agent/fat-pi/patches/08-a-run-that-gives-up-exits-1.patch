@@ -1,0 +1,36 @@
+--- a/dist/modes/print-mode.js	2026-11-29 09:43:29.250956375 +0200
++++ b/dist/modes/print-mode.js	2026-11-29 09:45:13.458523378 +0200
+@@ -14,6 +14,9 @@
+ export async function runPrintMode(runtimeHost, options) {
+     const { mode, messages = [], initialMessage, initialImages } = options;
+     let exitCode = 0;
++    // Inkling: the last assistant reply the run produced, as its message_end said. The session's state is not enough:
++    // overflow recovery removes the failed reply from it before it gives up.
++    let lastAssistantReply;
+     let session = runtimeHost.session;
+     let unsubscribe;
+     let disposed = false;
+@@ -78,6 +81,9 @@
+         });
+         unsubscribe?.();
+         unsubscribe = session.subscribe((event) => {
++            if (event.type === "message_end" && event.message?.role === "assistant") {
++                lastAssistantReply = event.message;
++            }
+             if (mode === "json") {
+                 writeRawStdout(`${JSON.stringify(event)}\n`);
+             }
+@@ -97,6 +103,13 @@
+         for (const message of messages) {
+             await session.prompt(message);
+         }
++        if (mode === "json" && (lastAssistantReply?.stopReason === "error" || lastAssistantReply?.stopReason === "aborted")) {
++            // Inkling: a run that ends on a failed reply (retries exhausted, overflow recovery or compaction failed,
++            // an unretryable server answer, an abort) is not a finished task: say so by the exit status, as text mode
++            // does, so a harness can tell it from a normal finish.
++            console.error(`pi: the run ended on a failed reply (${lastAssistantReply.stopReason}): ${lastAssistantReply.errorMessage || `Request ${lastAssistantReply.stopReason}`}`);
++            exitCode = 1;
++        }
+         if (mode === "text") {
+             const state = session.state;
+             const lastMessage = state.messages[state.messages.length - 1];
