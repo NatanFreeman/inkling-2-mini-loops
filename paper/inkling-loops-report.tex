@@ -44,7 +44,7 @@
 \large Technical Report}
 
 \author{Natan Freeman \\ Israel Ministry of Defense \\ \texttt{natanfreeman@icloud.com}}
-\date{\ph{publication date}}
+\date{15 December 2026}
 
 \begin{document}
 \maketitle
@@ -68,7 +68,7 @@ weight slices of those heads, trained by distillation toward the ablated model w
 halving of the heads' output and 16 output columns set to zero by gradient attribution. On 8 held-out loop contexts
 (64 samples each), \loopstwo{} lowers the loop rate from 78.9\,\% to 20.9\,\%, and changes the mean log-probability
 of clean agent text by 0.031 nats per token. The patch changes 10 tensor slices and nothing else, and it loads into
-the unmodified server. On the 106-task DeepSWE agent benchmark, \loopstwo{} solves \ph{N} tasks, against 36 for the
+the unmodified server. On the 106-task DeepSWE agent benchmark, no task loops with \loopstwo{} (7 with the unmodified model), and it solves 37 tasks, against 36 for the
 unmodified model. Every measurement ran on one 32\,GB RTX~5090. As a result, nothing here was
 tested beyond a 131,072-token window, an eighth of the model's trained context.
 Code, adapters, data and server images: \url{https://github.com/NatanFreeman/inkling-2-mini-loops}.
@@ -798,18 +798,29 @@ trials and no agent time limit. \Cref{tab:deepswe} compares the two runs.
 \toprule
  & Unmodified & \loopstwo \\
 \midrule
-Solved & 36 / 106 (34.0\,\%) & \phs{N} / 106 \\
-\quad solved by both / only this model & \phs{N} / \phs{N} & \phs{N} / \phs{N} \\
-\quad McNemar exact test & \multicolumn{2}{c}{\phs{p}} \\
-Replies cut at the 32,768-token limit & 45 / 24,970 & \phs{N} \\
-Tasks with a degenerate loop (rep\(_4>0.5\)) & 7 / 106 (6.6\,\%) & \phs{N} \\
+Solved & 36 / 106 (34.0\,\%) & 37 / 106 (34.9\,\%) \\
+\quad solved by both / only this model & 22 / 14 & 22 / 15 \\
+\quad McNemar exact test & \multicolumn{2}{c}{\(p=1.00\) (15 against 14 discordant)} \\
+Replies cut at the 32,768-token limit & 45 / 24,970 & 23 / 28,972 (6 tasks) \\
+Tasks with a degenerate loop (rep\(_4>0.5\)) & 7 / 106 (6.6\,\%) & \textbf{0 / 106} \\
+Trials ending in an error & 4 & 0 \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \noindent
-\ph{interpretation of the DeepSWE comparison}
-A Docker change
+The patch removes the loops in the agent setting. No task loops with \loopstwo{}, against 7 of 106 unmodified, and
+replies cut at the output limit fall from 45 to 23. We resampled each of the 23 cut replies once from its exact
+request on the \loopstwo{} server (seed 5000, 3,000 tokens). All 23 have a 4-gram repeat share between 0.00 and 0.06,
+far below the 0.5 loop line: they are long, honest reasoning, concentrated in two hard tasks
+(\texttt{etree-xml-diff-patch} 10, \texttt{superjson-error-stack-serialization} 7). All 7 tasks on which the
+unmodified model looped ran without a loop, and one of them, \texttt{oxvg-structural-selector-preservation}, is now
+solved; the unmodified model solved none of the 7. The solve rate is unchanged within noise: 37 against 36, with 22
+tasks solved by both, 15 only by \loopstwo{} and 14 only by the unmodified model (exact McNemar \(p=1.00\)). With
+one attempt per task, that turnover is run-to-run variance, so the run shows no measurable cost in task success.
+Neither run overflowed the 131,072-token window; the agent compacted its context 540 times in the \loopstwo{} run.
+Four pauses of the GPU for other work interrupted 16 \loopstwo{} trials; each was discarded and re-run from scratch,
+so every result is one whole attempt. A Docker change
 between the two runs deleted the task images, and they were rebuilt from the same Dockerfiles with fresh package
 downloads, so system packages may differ slightly between the runs.
 
@@ -860,7 +871,7 @@ its range. Concretely:
   \item The agent harness compacts its context at about 94k tokens, so the end-to-end runs never approach the window.
 \end{itemize}
 Testing at the full context needs a GPU with substantially more memory, such as the B200 plan the server defines
-but which we have never run. \par\noindent\ph{long-context evaluation, if run}
+but which we have never run.
 
 \paragraph{Small evaluation sets.}
 Loop rates rest on 9 localisation prompts from 7 tasks and 8 held-out contexts from 2 tasks, 6 of them from a
@@ -875,7 +886,6 @@ at other temperatures or efforts, and the patch was not trained for them.
 \paragraph{Limited capability check after patching.}
 Harm is measured as log-probability on 8 clean agent contexts and, end to end, by the DeepSWE run (\cref{sec:deepswe}). We
 did not re-run SWE-bench Verified or any non-agentic benchmark (knowledge, math, vision) on the patched model.
-\par\noindent\ph{post-patch benchmark results, if run}
 
 \paragraph{The cost metric has unexplained positive values} (\cref{sec:analysis}).
 
@@ -903,8 +913,8 @@ attention heads, in the last global layer of the looped core and the model's fin
 across seven unrelated coding tasks. A 22.2\,MB patch of those heads' weights, trained to imitate the ablated model
 at loop onsets and to leave clean text alone, cuts held-out loop rates from 78.9\,\% to 20.9\,\% at a clean-text
 cost of 0.031 nats per token. It installs without code changes into a serving stack that is itself held to the
-maker's numerics. \ph{one-sentence DeepSWE outcome} The two main open
-questions are the patch's behaviour beyond 131,072 tokens and its effect on whole agent sessions.
+maker's numerics. On all 106 DeepSWE tasks it removes every agent loop (7 tasks to 0) and solves 37 tasks against 36. The main open
+questions are the patch's behaviour beyond 131,072 tokens and its effect on benchmarks other than agentic coding.
 
 \paragraph{Code, weights and data availability.}
 Everything needed to reproduce this report is public under Apache-2.0:
@@ -1012,8 +1022,9 @@ C.~E. Jimenez, J.~Yang, A.~Wettig, S.~Yao, K.~Pei, O.~Press, and K.~Narasimhan.
 \newblock In \emph{ICLR}, 2024.
 
 \bibitem{deepswe}
-DeepSWE benchmark (113 tasks), run with the Harbor 0.27.0 harness.
-\newblock \ph{full citation}.
+Datacurve.
+\newblock {DeepSWE}: Measuring frontier coding agents on original, long-horizon engineering tasks.
+\newblock \emph{arXiv:2607.07946}, 2026. Run here with the Harbor 0.27.0 harness.
 
 \end{thebibliography}
 \endgroup

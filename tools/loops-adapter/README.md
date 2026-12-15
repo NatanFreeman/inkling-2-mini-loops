@@ -20,6 +20,8 @@ columns 1536 + {11, 402, 418, 419, 431, 442, 570, 651, 675, 698, 751, 752}, laye
 `9f20ed99fb28ccaa44697350e1fba7529baf9bb1d290c47a387cbffa6363304a`; server image
 `bash patch_server.sh <image> 9f20ed99...304a loops2` builds `<image>-loops2`. On the 8 held-out loop contexts
 (16 samples each): loop rate 21.1 % at cost 0.031, against loops1's 29.7 % at 0.034 and 78.9 % unmodified.
+On DeepSWE's 106 fat-set tasks (2026-12-12/15): no task looped (unmodified: 7 of 106) and 37 solved (unmodified: 36);
+see `docs/evidence.md`, "DeepSWE on the fat set, all 106 tasks, with the loops2 adapter".
 
 **loops1** is "trained + heads x0.5" (`checkpoints/loops-run1`, `tests/loops/variants/`): the run1 epoch-3 trained
 offsets on heads 12-17 of layers 17 and 23, with those heads' output halved. It holds the final bf16 values of 10

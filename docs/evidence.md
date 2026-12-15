@@ -743,3 +743,30 @@ koota-pair-relation-tracking 2, dynamodb-toolbox-lazy-recursive 1, koota-query-p
 oxvg-structural-selector-preservation 1, valibot-recursive-schema-composition 1); the rest were honest long
 reasoning. Not comparable to DeepSWE's leaderboard (113 tasks, mini-swe-agent).
 
+### DeepSWE on the fat set, all 106 tasks, with the loops2 adapter - measured, 2026-12-12/15
+
+`fat-loops2-full-1`: the setup of `fat-pmain47-full-3` above (Pi 0.83.0 with patches 01-08, 4 trials at a time on the
+RTX 5090, no agent time limit) on image `a24a5cf80a7e954a-loops2`, i.e. the model patched with
+`tools/loops-adapter/inkling-loops2.safetensors` ("trained + heads x0.5 + loop top16 off"; patched sha256 9f20ed99...).
+The task images were rebuilt for it after the 2026-12-06 Docker cutover deleted them: their base hermes-agent r16 from
+its saved layer (matches its pinned manifest), the task layers from the same Dockerfiles (package downloads fetched
+again). Four pauses of the GPU for other work interrupted 16 trials; each was moved aside and re-run from scratch, so every result
+is one whole attempt. Per task: `tests/loops/deepswe-loops2/per-task.csv`; the cut replies' classification:
+`tests/loops/deepswe-loops2/classify-cut.txt`; decisions: `tests/loops/decisions-log.md`.
+
+| | unmodified (`fat-pmain47-full-3`) | loops2 (`fat-loops2-full-1`) |
+|---|---|---|
+| tasks with a degenerate loop | 7 of 106 (6.6 %) | **0 of 106** |
+| solved | 36 of 106 (34.0 %) | **37 of 106 (34.9 %)** |
+| replies cut at 32,768 tokens | 45 of 24,970 | 23 of 28,972, on 6 tasks |
+| trials ending in an error | 4 (each the model's) | 0 |
+
+Each cut reply's request body was resampled once on the loops2 server (seed 5000, 3,000 tokens; `tests/loops/classify_cut.py`
+pointed at the loops2 server): 4-gram repeat share 0.00-0.06 for all 23 (etree-xml-diff-patch 10, superjson-error-stack-serialization
+7, kea-atomic-signal-selectors 3, clack, kcp-go, koota-deferred-mutation-buffer 1 each), i.e. honest long reasoning, none
+over the 0.5 loop line. All 7 tasks the unmodified model looped on ran without a loop; one of them,
+oxvg-structural-selector-preservation, is now solved (the unmodified model solved none of the 7). Solved sets: 22 both,
+15 loops2 only, 14 unmodified only; with one attempt per task, that turnover is the run-to-run noise, so the edit
+removes the loops at no measurable cost in solve rate. Pi compacted 540 times; no request overflowed the 131,072-token
+context in either run. Not comparable to DeepSWE's leaderboard (113 tasks, mini-swe-agent).
+

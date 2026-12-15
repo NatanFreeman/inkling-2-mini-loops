@@ -9,7 +9,8 @@ Faithful vLLM Serving Stack"** (Natan Freeman, Israel Ministry of Defense). The 
 reasoning loops: it repeats a short phrase until it runs out of output tokens. This repository holds:
 
 - **`loops2`**, a 22.2 MB patch to 10 weight slices of attention heads 12-17 in layers 17 and 23. On 8 held-out loop
-  contexts it lowers the loop rate from 78.9 % to 20.9 %, and it changes clean agent text by 0.031 nats per token.
+  contexts it lowers the loop rate from 78.9 % to 20.9 %, and it changes clean agent text by 0.031 nats per token. On all 106 DeepSWE agent tasks, no task loops (7 unmodified)
+  and it solves 37 (36 unmodified).
 - **The vLLM server** the work was done on: 44 patches to vLLM main at `94e09ea83` that serve the maker's checkpoint
   and prompt format exactly, with a public Docker image.
 - **The loop study**: the code that localised the loops to those heads and trained the patch, and every raw result.
